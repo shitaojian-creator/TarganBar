@@ -128,6 +128,8 @@ final class MediaControlEngine: ObservableObject {
 
     private var activeAudioApp: AudioProcessInfo?
     private var appIconCache: [String: NSImage] = [:]
+    private var pendingPlayState: Bool?
+    private var pendingPlayStateDeadline: Date = .distantPast
 
     // CoreAudio ProcessObjectList listener tracking
     private var trackedProcessObjects: [AudioObjectID] = []
@@ -185,20 +187,38 @@ final class MediaControlEngine: ObservableObject {
     // MARK: - Playback Controls
 
     func togglePlayPause() {
-        if MediaRemoteBridge.shared.sendCommand?(2, nil) == true { // kMRTogglePlayPause
-            isPlaying.toggle()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+        let targetState = !isPlaying
+        pendingPlayState = targetState
+        pendingPlayStateDeadline = Date().addingTimeInterval(0.85)
+        isPlaying = targetState
+        mediaRemoteIsPlaying = targetState
+
+        let store = TarganStore.shared
+        updateProgressTimerState(isOpen: store.isOpen, isMediaTab: store.selectedTab == .home)
+
+        // Prefer explicit Play (0) / Pause (1) MediaRemote command; fall back to Toggle (2)
+        let explicitCmd: UInt32 = targetState ? 0 : 1
+        let sentMR = (MediaRemoteBridge.shared.sendCommand?(explicitCmd, nil) == true)
+            || (MediaRemoteBridge.shared.sendCommand?(2, nil) == true)
+
+        if sentMR {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 self?.refreshFromMediaRemote()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) { [weak self] in
+                self?.refreshFromMediaRemote()
+                self?.refreshAudioProcessActivity()
             }
             return
         }
         if let bid = activeBundleID, (bid == "com.apple.Music" || bid == "com.spotify.client"), isAppRunning(bid) {
             let appName = bid == "com.spotify.client" ? "Spotify" : "Music"
             runAppleScript("tell application \"\(appName)\" to playpause")
-            isPlaying.toggle()
         } else {
             sendSystemMediaKey(16) // NX_KEYTYPE_PLAY
-            isPlaying.toggle()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.refreshFromMediaRemote()
         }
     }
 
@@ -534,8 +554,17 @@ final class MediaControlEngine: ObservableObject {
 
         // Priority: Controllable MediaRemote playback > Higher-priority MediaPlayer CoreAudio > Idle
         if mediaRemoteHasTitle && (mediaRemoteIsPlaying || activeAudioApp == nil || sameClientAsAudio || mrPriority >= audioPriority) {
-            let effectivePlaying = mediaRemoteIsPlaying || (sameClientAsAudio && activeAudioApp != nil)
-            isPlaying = effectivePlaying
+            // Trust MediaRemote's authoritative playing state so pausing doesn't flip back to "playing"
+            // while CoreAudio output streams take 2-5 seconds to wind down.
+            var resolvedPlaying = mediaRemoteIsPlaying
+            if let pending = pendingPlayState {
+                if resolvedPlaying == pending || Date() >= pendingPlayStateDeadline {
+                    pendingPlayState = nil
+                } else {
+                    resolvedPlaying = pending
+                }
+            }
+            isPlaying = resolvedPlaying
             title = mediaRemoteTitle
             let resolvedClientName = mediaRemoteClientName
                 ?? activeAudioApp?.name
@@ -552,7 +581,15 @@ final class MediaControlEngine: ObservableObject {
                 sourceAppIcon = activeAudioApp?.icon
             }
         } else if let app = activeAudioApp {
-            isPlaying = true
+            var resolvedPlaying = true
+            if let pending = pendingPlayState {
+                if Date() >= pendingPlayStateDeadline {
+                    pendingPlayState = nil
+                } else {
+                    resolvedPlaying = pending
+                }
+            }
+            isPlaying = resolvedPlaying
             title = "\(app.name) 正在播放音频"
             artist = "系统音频活动"
             durationSeconds = 0
@@ -561,6 +598,7 @@ final class MediaControlEngine: ObservableObject {
             sourceAppIcon = app.icon
             activeBundleID = app.bundleID
         } else {
+            pendingPlayState = nil
             isPlaying = false
             title = "未在播放"
             artist = ""

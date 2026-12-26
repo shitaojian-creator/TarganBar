@@ -87,7 +87,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         win.isMovableByWindowBackground = true
         win.minSize = NSSize(width: 640, height: 460)
         win.center()
-        win.isReleasedWhenClosed = true
+        // ARC exclusively owns `self.window`; setting isReleasedWhenClosed = true causes an ObjC over-release crash on close.
+        win.isReleasedWhenClosed = false
         win.delegate = self
         win.contentView = NSHostingView(rootView: TarganSettingsView())
 
@@ -101,9 +102,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         TarganStore.shared.saveImmediately()
-        window?.contentView = nil
-        window = nil
-        DispatchQueue.main.async {
+        let closingWindow = notification.object as? NSWindow
+        closingWindow?.delegate = nil
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let closingWindow, self.window === closingWindow {
+                closingWindow.contentView = nil
+                self.window = nil
+            }
             if self.window?.isVisible != true {
                 NSApp.setActivationPolicy(.accessory)
                 malloc_zone_pressure_relief(nil, 0)

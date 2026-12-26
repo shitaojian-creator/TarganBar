@@ -12,6 +12,31 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 
+// MARK: - Unified Island Shape (Single Concrete Animatable Shape, Zero AnyShape Erasure)
+
+struct TarganIslandShape: Shape {
+    var isFloating: Bool
+    var topCornerRadius: CGFloat
+    var bottomCornerRadius: CGFloat
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(topCornerRadius, bottomCornerRadius) }
+        set {
+            topCornerRadius = newValue.first
+            bottomCornerRadius = newValue.second
+        }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        guard rect.width > 0, rect.height > 0 else { return Path() }
+        if isFloating {
+            let r = max(0, min(bottomCornerRadius, rect.width / 2, rect.height / 2))
+            return Path(roundedRect: rect, cornerRadius: r, style: .continuous)
+        }
+        return NotchShape(topCornerRadius: topCornerRadius, bottomCornerRadius: bottomCornerRadius).path(in: rect)
+    }
+}
+
 // MARK: - Root Shell View (NotchKit Single-Surface Morph)
 
 struct NotchShellView: View {
@@ -116,10 +141,10 @@ struct NotchShellView: View {
     }
 
     var body: some View {
-        let shape = AnyShape(
-            isFloatingIsland
-                ? AnyShape(RoundedRectangle(cornerRadius: isOpen ? 26 : collapsedHeight / 2, style: .continuous))
-                : AnyShape(NotchShape(topCornerRadius: topRadius, bottomCornerRadius: bottomRadius))
+        let shape = TarganIslandShape(
+            isFloating: isFloatingIsland,
+            topCornerRadius: topRadius,
+            bottomCornerRadius: bottomRadius
         )
 
         VStack(spacing: 0) {

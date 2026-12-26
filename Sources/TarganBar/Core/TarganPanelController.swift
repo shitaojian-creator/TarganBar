@@ -56,7 +56,7 @@ final class TarganPanelController: NSObject {
     }
 
     func setup<Content: View>(rootView: Content) {
-        let initialScreen = resolveTargetScreen(forMouse: NSEvent.mouseLocation)
+        guard let initialScreen = resolveTargetScreen(forMouse: NSEvent.mouseLocation) else { return }
         updateMetrics(for: initialScreen)
 
         let frame = computeCompactClosedFrame(for: initialScreen)
@@ -133,7 +133,7 @@ final class TarganPanelController: NSObject {
         collapseResizeWorkItem?.cancel()
         collapseResizeWorkItem = nil
 
-        let mouseScreen = resolveTargetScreen(forMouse: NSEvent.mouseLocation)
+        guard let mouseScreen = resolveTargetScreen(forMouse: NSEvent.mouseLocation) else { return }
         if activeScreenID != mouseScreen.notch_stableID || activeScreen !== mouseScreen {
             attachPanel(to: mouseScreen)
         } else {
@@ -263,9 +263,9 @@ final class TarganPanelController: NSObject {
 
     // MARK: - Multi-Screen Resolution & Geometry
 
-    func resolveTargetScreen(forMouse loc: NSPoint) -> NSScreen {
+    func resolveTargetScreen(forMouse loc: NSPoint) -> NSScreen? {
         let screens = NSScreen.screens
-        guard !screens.isEmpty else { return NSScreen.main! }
+        guard !screens.isEmpty else { return NSScreen.main }
 
         switch TarganStore.shared.settings.displayMode {
         case .followMouse:
@@ -274,7 +274,7 @@ final class TarganPanelController: NSObject {
             }
             return NSScreen.main ?? screens[0]
         case .builtInNotchOnly:
-            return screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main ?? screens[0]
+            return screens.first(where: { $0.notch_hasPhysicalNotch }) ?? NSScreen.main ?? screens[0]
         case .primaryOnly:
             return screens[0]
         }
@@ -292,7 +292,7 @@ final class TarganPanelController: NSObject {
     func recomputeScreenMetrics() {
         let screens = NSScreen.screens
         let matched = activeScreenID.flatMap { id in screens.first(where: { $0.notch_stableID == id }) }
-        let screen = matched ?? resolveTargetScreen(forMouse: NSEvent.mouseLocation)
+        guard let screen = matched ?? resolveTargetScreen(forMouse: NSEvent.mouseLocation) else { return }
         attachPanel(to: screen)
     }
 
@@ -427,8 +427,8 @@ final class TarganPanelController: NSObject {
         collapseResizeWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.collapseResizeWorkItem = nil
-            guard let self, !TarganStore.shared.isOpen, let panel = self.panel else { return }
-            let screen = self.activeScreen ?? self.resolveTargetScreen(forMouse: NSEvent.mouseLocation)
+            guard let self, !TarganStore.shared.isOpen, let panel = self.panel,
+                  let screen = self.activeScreen ?? self.resolveTargetScreen(forMouse: NSEvent.mouseLocation) else { return }
             let compact = self.computeCompactClosedFrame(for: screen)
             if panel.frame != compact {
                 panel.setFrame(compact, display: false)
@@ -499,7 +499,7 @@ final class TarganPanelController: NSObject {
         let loc = NSEvent.mouseLocation
 
         if !store.isOpen {
-            let targetScreen = resolveTargetScreen(forMouse: loc)
+            guard let targetScreen = resolveTargetScreen(forMouse: loc) else { return }
             let topOffset = currentTopOffset(for: targetScreen)
             if loc.y < targetScreen.frame.maxY - (topOffset + 68) {
                 cancelPendingHover()
@@ -530,7 +530,7 @@ final class TarganPanelController: NSObject {
                 cancelPendingHover()
             }
         } else {
-            let screen = activeScreen ?? resolveTargetScreen(forMouse: loc)
+            guard let screen = activeScreen ?? resolveTargetScreen(forMouse: loc) else { return }
             let openHitRect = currentOpenHitRect(on: screen)
 
             if event.type == .leftMouseDown && !NotchGeometry.contains(openHitRect, loc) {
@@ -610,7 +610,7 @@ final class TarganPanelController: NSObject {
             self?.hoverOpenWorkItem = nil
             guard let self else { return }
             let loc = NSEvent.mouseLocation
-            let screen = self.resolveTargetScreen(forMouse: loc)
+            guard let screen = self.resolveTargetScreen(forMouse: loc) else { return }
             if NotchGeometry.contains(self.currentClosedHitRect(on: screen), loc) {
                 self.open()
             }
@@ -631,7 +631,7 @@ final class TarganPanelController: NSObject {
             self?.hoverCloseWorkItem = nil
             guard let self else { return }
             let loc = NSEvent.mouseLocation
-            let screen = self.activeScreen ?? self.resolveTargetScreen(forMouse: loc)
+            guard let screen = self.activeScreen ?? self.resolveTargetScreen(forMouse: loc) else { return }
             if !NotchGeometry.contains(self.currentOpenHitRect(on: screen), loc) {
                 self.close(restorePreviousApp: false)
             }
@@ -701,8 +701,7 @@ final class TarganPanelController: NSObject {
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                guard let self else { return }
-                let s = self.resolveTargetScreen(forMouse: NSEvent.mouseLocation)
+                guard let self, let s = self.resolveTargetScreen(forMouse: NSEvent.mouseLocation) else { return }
                 self.attachPanel(to: s)
             }
             .store(in: &cancellables)

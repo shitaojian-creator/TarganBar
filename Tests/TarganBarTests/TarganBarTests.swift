@@ -272,4 +272,14 @@ final class TarganBarTests: XCTestCase {
         ])
         XCTAssertEqual(best?.bundleID, "com.netease.163music")
     }
+
+    func testIslandShapeProducesValidPathInBothFloatingAndDockedModes() {
+        let rect = CGRect(x: 0, y: 0, width: 220, height: 34)
+        let floating = TarganIslandShape(isFloating: true, topCornerRadius: 0, bottomCornerRadius: 17)
+        let docked = TarganIslandShape(isFloating: false, topCornerRadius: 8, bottomCornerRadius: 12)
+
+        XCTAssertFalse(floating.path(in: rect).isEmpty)
+        XCTAssertFalse(docked.path(in: rect).isEmpty)
+        XCTAssertTrue(floating.path(in: .zero).isEmpty)
+    }
 }
