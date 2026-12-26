@@ -115,8 +115,7 @@ final class AirDropShelfEngine: ObservableObject {
             let validIDs = Set(items.prefix(maxThumbnailCache).map(\.id))
             thumbnails = thumbnails.filter { validIDs.contains($0.key) }
         }
-        let fallback = NSWorkspace.shared.icon(forFile: item.url.path)
-        fallback.size = NSSize(width: 36, height: 36)
+        let fallback = targanRasterizedIcon(forFile: item.url.path, pointSize: 36)
         thumbnails[item.id] = fallback
 
         guard !item.isDirectory else { return }

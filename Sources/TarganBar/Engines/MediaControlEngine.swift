@@ -321,6 +321,22 @@ final class MediaControlEngine: ObservableObject {
         clientBundleID: String?,
         clientName: String?
     ) {
+        let bid = clientBundleID ?? ""
+        let cName = clientName ?? ""
+        if Self.isIgnoredAudioApp(bundleID: bid, appName: cName) {
+            mediaRemoteHasTitle = false
+            mediaRemoteIsPlaying = false
+            mediaRemoteTitle = ""
+            mediaRemoteArtist = ""
+            mediaRemoteDuration = 0
+            mediaRemoteElapsed = 0
+            mediaRemoteArtwork = nil
+            mediaRemoteBundleID = nil
+            mediaRemoteClientName = nil
+            reconcileDisplayState()
+            return
+        }
+
         let rawTitle = (info["kMRMediaRemoteNowPlayingInfoTitle"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawArtist = (info["kMRMediaRemoteNowPlayingInfoArtist"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawAlbum = (info["kMRMediaRemoteNowPlayingInfoAlbum"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -444,7 +460,7 @@ final class MediaControlEngine: ObservableObject {
             mElement: kAudioObjectPropertyElementMain
         )
 
-        var detected: AudioProcessInfo?
+        var candidates: [AudioProcessInfo] = []
         for obj in objs {
             var running: UInt32 = 0
             var rSize = UInt32(MemoryLayout<UInt32>.size)
@@ -463,10 +479,16 @@ final class MediaControlEngine: ObservableObject {
             let rawBID = (cfBid?.takeRetainedValue() as String?) ?? ""
             if ignoredDaemonPrefixes.contains(where: { rawBID.hasPrefix($0) }) { continue }
 
-            if let resolved = resolveHostApp(pid: pid, fallbackBundleID: rawBID) {
-                detected = resolved
-                break
+            if let resolved = resolveHostApp(pid: pid, fallbackBundleID: rawBID),
+               !Self.isIgnoredAudioApp(bundleID: resolved.bundleID, appName: resolved.name),
+               Self.mediaFallbackPriority(bundleID: resolved.bundleID, appName: resolved.name) > 0 {
+                candidates.append(resolved)
             }
+        }
+
+        var detected: AudioProcessInfo?
+        if let best = Self.selectBestAudioCandidate(candidates.map { ($0.name, $0.bundleID) }) {
+            detected = candidates.first(where: { $0.bundleID == best.bundleID && $0.name == best.name })
         }
 
         activeAudioApp = detected
@@ -502,9 +524,17 @@ final class MediaControlEngine: ObservableObject {
 
     private func reconcileDisplayState() {
         let sameClientAsAudio = (mediaRemoteBundleID != nil && mediaRemoteBundleID == activeAudioApp?.bundleID)
-        let effectivePlaying = mediaRemoteIsPlaying || (activeAudioApp != nil)
+        let mrPriority = Self.mediaFallbackPriority(
+            bundleID: mediaRemoteBundleID ?? "",
+            appName: mediaRemoteClientName ?? ""
+        )
+        let audioPriority = activeAudioApp.map {
+            Self.mediaFallbackPriority(bundleID: $0.bundleID, appName: $0.name)
+        } ?? 0
 
-        if mediaRemoteHasTitle && (mediaRemoteIsPlaying || activeAudioApp == nil || sameClientAsAudio) {
+        // Priority: Controllable MediaRemote playback > Higher-priority MediaPlayer CoreAudio > Idle
+        if mediaRemoteHasTitle && (mediaRemoteIsPlaying || activeAudioApp == nil || sameClientAsAudio || mrPriority >= audioPriority) {
+            let effectivePlaying = mediaRemoteIsPlaying || (sameClientAsAudio && activeAudioApp != nil)
             isPlaying = effectivePlaying
             title = mediaRemoteTitle
             let resolvedClientName = mediaRemoteClientName
@@ -638,9 +668,8 @@ final class MediaControlEngine: ObservableObject {
 
     private func cachedIcon(forAppPath path: String) -> NSImage {
         if let cached = appIconCache[path] { return cached }
-        if appIconCache.count >= 24 { appIconCache.removeAll() }
-        let img = NSWorkspace.shared.icon(forFile: path)
-        img.size = NSSize(width: 40, height: 40)
+        if appIconCache.count >= 12 { appIconCache.removeAll() }
+        let img = targanRasterizedIcon(forFile: path, pointSize: 36)
         appIconCache[path] = img
         return img
     }
@@ -703,6 +732,73 @@ final class MediaControlEngine: ObservableObject {
     nonisolated static func resolveAppBundlePath(fromExecutablePath path: String) -> String? {
         guard let range = path.range(of: ".app/") else { return nil }
         return String(path[..<range.upperBound].dropLast())
+    }
+
+    nonisolated static func isIgnoredAudioApp(bundleID: String, appName: String) -> Bool {
+        let bid = bundleID.lowercased()
+        let name = appName.lowercased()
+        let ignoredKeywords = [
+            "uu", "uuremote", "uu远程", "netease.uu",
+            "sunlogin", "oray", "向日葵",
+            "todesk", "parsec", "teamviewer", "anydesk",
+            "moonlight", "rustdesk", "jumpdesktop",
+            "blackhole", "loopback", "soundsource", "rogueamoeba"
+        ]
+        if ignoredKeywords.contains(where: { bid.contains($0) || name.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    /// Priority for CoreAudio active-output fallback:
+    /// 3 = Dedicated Music Players (NetEase Cloud Music, Apple Music, Spotify, QQ Music...)
+    /// 2 = Dedicated Video/Podcast Players (IINA, VLC, Infuse, QuickTime, Bilibili...)
+    /// 1 = Web Browsers (Chrome, Safari, Arc, Edge, Firefox...)
+    /// 0 = Non-media apps (ignored in media HUD)
+    nonisolated static func mediaFallbackPriority(bundleID: String, appName: String) -> Int {
+        if isIgnoredAudioApp(bundleID: bundleID, appName: appName) { return 0 }
+        let bid = bundleID.lowercased()
+        let name = appName.lowercased()
+
+        let musicKeys = [
+            "com.apple.music", "com.spotify.client",
+            "com.netease.163music", "neteasemusic", "网易云",
+            "com.tencent.qqmusic", "qqmusic", "qq音乐",
+            "kugou", "酷狗", "soda", "汽水音乐", "yesplaymusic",
+            "tidal", "qobuz", "audirvana", "foobar2000"
+        ]
+        if musicKeys.contains(where: { bid.contains($0) || name.contains($0) }) {
+            return 3
+        }
+
+        let videoKeys = [
+            "iina", "vlc", "infuse", "quicktime", "bilibili", "哔哩哔哩",
+            "potplayer", "elmedia", "mpv", "podcasts", "播客"
+        ]
+        if videoKeys.contains(where: { bid.contains($0) || name.contains($0) }) {
+            return 2
+        }
+
+        let browserKeys = [
+            "com.google.chrome", "com.apple.safari", "company.thebrowser.browser",
+            "com.microsoft.edgemac", "org.mozilla.firefox", "com.brave.browser",
+            "com.vivaldi.vivaldi", "com.operasoftware.opera", "zen", "orion", "chromium"
+        ]
+        if browserKeys.contains(where: { bid.contains($0) || name.contains($0) }) {
+            return 1
+        }
+        return 0
+    }
+
+    nonisolated static func selectBestAudioCandidate(
+        _ candidates: [(name: String, bundleID: String)]
+    ) -> (name: String, bundleID: String)? {
+        candidates
+            .filter { mediaFallbackPriority(bundleID: $0.bundleID, appName: $0.name) > 0 }
+            .max { a, b in
+                mediaFallbackPriority(bundleID: a.bundleID, appName: a.name) <
+                    mediaFallbackPriority(bundleID: b.bundleID, appName: b.name)
+            }
     }
 
     private nonisolated static func downsampleArtwork(_ data: Data, maxSide: CGFloat) -> NSImage? {

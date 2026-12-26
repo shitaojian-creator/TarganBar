@@ -112,6 +112,10 @@ final class TarganBarAppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] isOpen, tab in
                 self?.syncSystemStatsMonitoring()
                 MediaControlEngine.shared.syncTimerWithVisibility(isOpen: isOpen, isMediaTab: tab == .home)
+                TerminalSessionEngine.shared.scheduleIdleReclaimIfClosed(isOpen: isOpen)
+                if !isOpen {
+                    ClipboardEngine.shared.clearDecodedThumbnailCache()
+                }
             }
             .store(in: &cancellables)
 

@@ -10,9 +10,45 @@ import Combine
 import Foundation
 import ServiceManagement
 
+/// Renders a file/app icon into a compact single-representation 2x NSImage so
+/// multi-megabyte 512px/1024px ICNS representations are never retained in caches.
+func targanRasterizedIcon(forFile path: String, pointSize: CGFloat) -> NSImage {
+    autoreleasepool {
+        let raw = NSWorkspace.shared.icon(forFile: path)
+        let px = max(16, Int((pointSize * 2.0).rounded()))
+        let targetSize = NSSize(width: pointSize, height: pointSize)
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: px,
+            height: px,
+            bitsPerComponent: 8,
+            bytesPerRow: px * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            raw.size = targetSize
+            return raw
+        }
+
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        raw.draw(in: NSRect(x: 0, y: 0, width: px, height: px))
+        NSGraphicsContext.restoreGraphicsState()
+
+        if let cg = ctx.makeImage() {
+            return NSImage(cgImage: cg, size: targetSize)
+        }
+        raw.size = targetSize
+        return raw
+    }
+}
+
 // MARK: - Active Tabs & Display Modes
 
 enum TarganExternalIdleStyle: String, Codable, CaseIterable, Identifiable {
+    case floatingPill
     case slimNotch
     case standardNotch
     case completelyHidden
@@ -21,9 +57,10 @@ enum TarganExternalIdleStyle: String, Codable, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .slimNotch: return "超薄纯黑额头（推荐）"
-        case .standardNotch: return "仿真 MacBook 刘海"
-        case .completelyHidden: return "0 像素完全隐形"
+        case .floatingPill: return "悬浮胶囊岛（不贴顶）"
+        case .slimNotch: return "贴顶超薄额头"
+        case .standardNotch: return "贴顶仿真刘海"
+        case .completelyHidden: return "贴顶 0 像素隐形"
         }
     }
 }
@@ -220,7 +257,8 @@ struct TarganMouseSettings: Codable, Equatable {
 struct TarganSettings: Codable, Equatable {
     // Notch & Appearance
     var showMenuBarIcon: Bool = true
-    var externalIdleStyle: TarganExternalIdleStyle = .slimNotch
+    var externalIdleStyle: TarganExternalIdleStyle = .floatingPill
+    var externalFloatingTopOffset: Double = 30.0
     var displayMode: TarganDisplayMode = .followMouse
     var hapticFeedback: Bool = true
     var openOnHover: Bool = true
@@ -260,7 +298,8 @@ struct TarganSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         showMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? true
-        externalIdleStyle = try c.decodeIfPresent(TarganExternalIdleStyle.self, forKey: .externalIdleStyle) ?? .slimNotch
+        externalIdleStyle = try c.decodeIfPresent(TarganExternalIdleStyle.self, forKey: .externalIdleStyle) ?? .floatingPill
+        externalFloatingTopOffset = try c.decodeIfPresent(Double.self, forKey: .externalFloatingTopOffset) ?? 30.0
         displayMode = try c.decodeIfPresent(TarganDisplayMode.self, forKey: .displayMode) ?? .followMouse
         hapticFeedback = try c.decodeIfPresent(Bool.self, forKey: .hapticFeedback) ?? true
         openOnHover = try c.decodeIfPresent(Bool.self, forKey: .openOnHover) ?? true

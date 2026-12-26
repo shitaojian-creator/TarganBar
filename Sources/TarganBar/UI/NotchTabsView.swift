@@ -184,7 +184,7 @@ struct ClipboardTabView: View {
                         ForEach(filtered) { item in
                             let isCopied = (copiedItemID == item.id)
                             HStack(spacing: 8) {
-                                if item.kind == .image, let data = item.imageData, let thumb = NSImage(data: data) {
+                                if let thumb = clipboard.thumbnail(for: item) {
                                     Image(nsImage: thumb)
                                         .resizable()
                                         .aspectRatio(contentMode: .fill)

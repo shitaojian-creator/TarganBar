@@ -90,23 +90,33 @@ On macOS, achieving a smooth everyday workflow often means running 3–4 separat
 
 ---
 
-## Download
+## Download & Install
 
-Download the pre-built Apple Silicon app from [Releases](https://github.com/shitaojian-creator/TarganBar/releases/latest):
+### Option 1: One-Line Installer (Recommended, Zero Gatekeeper Prompts)
 
-- `TarganBar-1.0.0-arm64.dmg` — Open and drag `TarganBar.app` into `Applications` (recommended)
-- `TarganBar-1.0.0-arm64.zip` — Extract and move `TarganBar.app` into `Applications`
+Automatically downloads the Universal build (Apple Silicon + Intel), verifies SHA-256, removes the macOS quarantine attribute, installs to `/Applications`, and launches TarganBar:
 
-> **First Launch**: Since open-source builds are ad-hoc signed without Apple notarization, run the following command once if Gatekeeper blocks launch:
+```bash
+curl -fsSL https://raw.githubusercontent.com/shitaojian-creator/TarganBar/main/install.sh | bash
+```
+
+### Option 2: Manual Download
+
+Download the Universal macOS package (Apple Silicon + Intel) from [Releases](https://github.com/shitaojian-creator/TarganBar/releases/latest):
+
+- `TarganBar-1.0.0-universal.dmg` — Open and drag `TarganBar.app` into `Applications`
+- `TarganBar-1.0.0-universal.zip` — Extract and move `TarganBar.app` into `Applications`
+
+> **Gatekeeper Notice**: Because open-source builds are ad-hoc signed without paid Apple Developer notarization, macOS may show *"TarganBar is damaged and can't be opened"* when downloaded via a web browser. Run this once to clear the quarantine flag:
 > ```bash
-> xattr -cr /Applications/TarganBar.app
+> xattr -cr /Applications/TarganBar.app && open -a /Applications/TarganBar.app
 > ```
 
 ---
 
 ## Requirements & Build
 
-- **macOS**: 14.0 (Sonoma) or later
+- **macOS**: 14.0 (Sonoma) or later (Universal: Apple Silicon & Intel)
 - **Toolchain**: Xcode 15+ / Swift 5.9+
 
 ```bash

@@ -124,6 +124,8 @@ final class SystemStatsEngine: ObservableObject {
         isAppDetailExpanded = false
         prevProcCPUTimeNs.removeAll()
         prevProcSampleTime = 0
+        appIconCache.removeAll()
+        topUsageApps.removeAll()
         timer?.cancel()
         timer = nil
     }
@@ -169,11 +171,10 @@ final class SystemStatsEngine: ObservableObject {
         if let cached = appIconCache[appPath] {
             return cached
         }
-        if appIconCache.count >= 32 {
+        if appIconCache.count >= 24 {
             appIconCache.removeAll()
         }
-        let img = NSWorkspace.shared.icon(forFile: appPath)
-        img.size = NSSize(width: 20, height: 20)
+        let img = targanRasterizedIcon(forFile: appPath, pointSize: 20)
         appIconCache[appPath] = img
         return img
     }

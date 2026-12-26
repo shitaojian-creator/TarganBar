@@ -95,21 +95,32 @@ TarganBar 从架构第一天就把「不浪费一次 CPU 唤醒」作为硬约�
 
 ## 下载安装
 
-前往 [Releases 页面](https://github.com/shitaojian-creator/TarganBar/releases/latest) 下载预编译安装包：
+### 方式一：一行命令直装（推荐，下载即用）
 
-- `TarganBar-1.0.0-arm64.dmg` — 打开镜像后将 `TarganBar.app` 拖入「应用程序」文件夹（推荐）
-- `TarganBar-1.0.0-arm64.zip` — 解压后直接移入「应用程序」文件夹
+无需手动处理 macOS 隔离弹窗，自动下载通用版（Apple Silicon + Intel）、校验 SHA-256、安装到 `/Applications` 并直接启动：
 
-> **首次打开说明**：开源发行版采用 ad-hoc 签名，如 macOS 提示“无法验证开发者”，在终端执行一次以下命令即可正常启动：
+```bash
+curl -fsSL https://raw.githubusercontent.com/shitaojian-creator/TarganBar/main/install.sh | bash
+```
+
+### 方式二：手动下载安装包
+
+前往 [Releases 页面](https://github.com/shitaojian-creator/TarganBar/releases/latest) 下载预编译通用包（同时支持 Apple Silicon M1~M4 与 Intel Mac）：
+
+- `TarganBar-1.0.0-universal.dmg` — 打开镜像后将 `TarganBar.app` 拖入右侧 `Applications` 文件夹
+- `TarganBar-1.0.0-universal.zip` — 解压后直接移入「应用程序」文件夹
+
+> **为什么手动下载可能提示“已损坏”？**
+> 开源免费发行版未使用付费（\$99/年）Apple Developer ID 公证，从浏览器下载的文件会被 macOS 加上 `com.apple.quarantine` 隔离属性。若双击提示“已损坏”或“无法验证开发者”，在终端执行一次以下命令即可正常打开：
 > ```bash
-> xattr -cr /Applications/TarganBar.app
+> xattr -cr /Applications/TarganBar.app && open -a /Applications/TarganBar.app
 > ```
 
 ---
 
 ## 系统要求与源码构建
 
-- **系统要求**：macOS 14.0（Sonoma）或更高版本（推荐 Apple Silicon）
+- **系统要求**：macOS 14.0（Sonoma）或更高版本（Apple Silicon 与 Intel 通用）
 - **构建环境**：Xcode 15+ / Swift 5.9+
 
 ```bash

@@ -6,10 +6,12 @@
 //
 
 import AppKit
+import Darwin
 import SwiftUI
 
 private enum TarganSettingsSection: String, CaseIterable, Identifiable {
     case general
+    case island
     case mouse
     case advanced
     case about
@@ -19,6 +21,7 @@ private enum TarganSettingsSection: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .general: return "通用"
+        case .island: return "灵动岛"
         case .mouse: return "鼠标"
         case .advanced: return "高级"
         case .about: return "关于"
@@ -28,6 +31,7 @@ private enum TarganSettingsSection: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .general: return "gearshape"
+        case .island: return "sparkles"
         case .mouse: return "computermouse"
         case .advanced: return "slider.horizontal.3"
         case .about: return "info.circle"
@@ -37,6 +41,7 @@ private enum TarganSettingsSection: String, CaseIterable, Identifiable {
     var tint: Color {
         switch self {
         case .general: return .blue
+        case .island: return .purple
         case .mouse: return .indigo
         case .advanced: return .gray
         case .about: return .teal
@@ -82,7 +87,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         win.isMovableByWindowBackground = true
         win.minSize = NSSize(width: 640, height: 460)
         win.center()
-        win.isReleasedWhenClosed = false
+        win.isReleasedWhenClosed = true
         win.delegate = self
         win.contentView = NSHostingView(rootView: TarganSettingsView())
 
@@ -96,9 +101,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         TarganStore.shared.saveImmediately()
+        window?.contentView = nil
+        window = nil
         DispatchQueue.main.async {
             if self.window?.isVisible != true {
                 NSApp.setActivationPolicy(.accessory)
+                malloc_zone_pressure_relief(nil, 0)
             }
         }
     }
@@ -258,6 +266,8 @@ struct TarganSettingsView: View {
                     switch selection {
                     case .general:
                         GeneralSettingsPane()
+                    case .island:
+                        IslandSettingsPane()
                     case .mouse:
                         MouseSettingsPane()
                     case .advanced:
@@ -344,22 +354,9 @@ private struct GeneralSettingsPane: View {
             )
             SettingsInsetDivider()
             SettingsToggleRow(title: "在菜单栏显示图标", isOn: $store.settings.showMenuBarIcon)
-            SettingsInsetDivider()
-            HStack {
-                Text("屏幕宽度适配").font(.system(size: 13))
-                Spacer()
-                Text(
-                    store.settings.autoAdaptWidth
-                        ? TarganPanelController.shared.currentDisplayAdaptationSummary()
-                        : "固定 \(Int(store.settings.openWidth)) pt"
-                )
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            }
-            .padding(.vertical, 6)
         }
 
-        SettingsGroupCard("灵动岛模块") {
+        SettingsGroupCard("功能模块") {
             SettingsToggleRow(title: "媒体控制", icon: "music.note", iconTint: .pink, isOn: $store.settings.enableMedia)
             SettingsInsetDivider()
             SettingsToggleRow(title: "隔空传送", icon: "paperplane.fill", iconTint: .blue, isOn: $store.settings.enableAirDropShelf)
@@ -371,6 +368,151 @@ private struct GeneralSettingsPane: View {
             SettingsToggleRow(title: "音频与蓝牙", icon: "headphones", iconTint: .purple, isOn: $store.settings.enableDevices)
             SettingsInsetDivider()
             SettingsToggleRow(title: "终端", icon: "apple.terminal", iconTint: .gray, isOn: $store.settings.enableTerminal)
+        }
+
+        SettingsGroupCard("快捷键") {
+            SettingsToggleRow(title: "启用全局快捷键", isOn: $store.settings.enableGlobalHotKeys)
+
+            if store.settings.enableGlobalHotKeys {
+                SettingsInsetDivider()
+                HStack {
+                    Text("展开 / 收起灵动岛").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    Spacer()
+                    SettingsKeycapView(keys: ["⌥", "Space"])
+                }
+                .padding(.vertical, 5)
+
+                HStack {
+                    Text("粘贴板").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    Spacer()
+                    SettingsKeycapView(keys: ["⇧", "⌘", "V"])
+                }
+                .padding(.vertical, 5)
+
+                HStack {
+                    Text("终端").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    Spacer()
+                    SettingsKeycapView(keys: ["⌃", "`"])
+                }
+                .padding(.vertical, 5)
+            }
+        }
+    }
+}
+
+// MARK: - 2. Island Pane
+
+private struct IslandSettingsPane: View {
+    @ObservedObject private var store = TarganStore.shared
+    @State private var adaptationSummary: String = TarganPanelController.shared.currentDisplayAdaptationSummary()
+
+    var body: some View {
+        SettingsGroupCard("屏幕与外观") {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("当前屏幕适配").font(.system(size: 13))
+                    Text(adaptationSummary)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("重新适配") {
+                    TarganPanelController.shared.recomputeScreenMetrics()
+                    adaptationSummary = TarganPanelController.shared.currentDisplayAdaptationSummary()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.vertical, 6)
+
+            SettingsInsetDivider()
+
+            HStack {
+                Text("多屏显示").font(.system(size: 13))
+                Spacer()
+                Picker("", selection: $store.settings.displayMode) {
+                    ForEach(TarganDisplayMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 214)
+            }
+            .padding(.vertical, 6)
+
+            SettingsInsetDivider()
+
+            HStack {
+                Text("外接/无刘海屏形态").font(.system(size: 13))
+                Spacer()
+                Picker("", selection: $store.settings.externalIdleStyle) {
+                    ForEach(TarganExternalIdleStyle.allCases) { style in
+                        Text(style.label).tag(style)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 214)
+            }
+            .padding(.vertical, 6)
+
+            if store.settings.externalIdleStyle == .floatingPill {
+                SettingsInsetDivider()
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("悬浮距顶部").font(.system(size: 13))
+                            Text("约 30 pt 时位于菜单栏正下方悬浮，不贴屏顶")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text("\(Int(store.settings.externalFloatingTopOffset)) pt")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $store.settings.externalFloatingTopOffset, in: 6...48, step: 2)
+                }
+                .padding(.vertical, 6)
+            }
+        }
+
+        SettingsGroupCard("展开与交互") {
+            SettingsToggleRow(title: "悬停打开灵动岛", isOn: $store.settings.openOnHover)
+
+            if store.settings.openOnHover {
+                SettingsInsetDivider()
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("悬停延迟").font(.system(size: 13))
+                        Spacer()
+                        Text(String(format: "%.2f 秒", store.settings.hoverOpenDelay))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $store.settings.hoverOpenDelay, in: 0.00...0.30, step: 0.02)
+                }
+                .padding(.vertical, 6)
+            }
+
+            SettingsInsetDivider()
+            SettingsToggleRow(title: "拖入文件自动打开隔空传送", isOn: $store.settings.openOnFileDrag)
+            SettingsInsetDivider()
+            SettingsToggleRow(title: "展开时触控板轻震", isOn: $store.settings.hapticFeedback)
+            SettingsInsetDivider()
+            SettingsToggleRow(title: "全屏应用时屏蔽悬停", isOn: $store.settings.hideInFullscreen)
+        }
+
+        SettingsGroupCard("收起态实时活动") {
+            SettingsToggleRow(title: "媒体播放", isOn: $store.settings.liveActivityMedia)
+            SettingsInsetDivider()
+            SettingsToggleRow(title: "相机与麦克风提示", isOn: $store.settings.liveActivityPrivacy)
+            SettingsInsetDivider()
+            SettingsToggleRow(title: "蓝牙接入提示", isOn: $store.settings.liveActivityBluetoothHUD)
+            SettingsInsetDivider()
+            SettingsToggleRow(title: "电源插拔提示", isOn: $store.settings.liveActivityPowerHUD)
+        }
+        .onAppear {
+            adaptationSummary = TarganPanelController.shared.currentDisplayAdaptationSummary()
         }
     }
 }
@@ -564,42 +706,13 @@ private struct MouseSettingsPane: View {
     }
 }
 
-// MARK: - 3. Advanced Pane
+// MARK: - 4. Advanced Pane
 
 private struct AdvancedSettingsPane: View {
     @ObservedObject private var store = TarganStore.shared
 
     var body: some View {
-        SettingsGroupCard("灵动岛") {
-            HStack {
-                Text("多屏显示").font(.system(size: 13))
-                Spacer()
-                Picker("", selection: $store.settings.displayMode) {
-                    ForEach(TarganDisplayMode.allCases) { mode in
-                        Text(mode.label).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 206)
-            }
-            .padding(.vertical, 6)
-
-            SettingsInsetDivider()
-
-            HStack {
-                Text("外接屏收起形态").font(.system(size: 13))
-                Spacer()
-                Picker("", selection: $store.settings.externalIdleStyle) {
-                    ForEach(TarganExternalIdleStyle.allCases) { style in
-                        Text(style.label).tag(style)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 206)
-            }
-            .padding(.vertical, 6)
-
-            SettingsInsetDivider()
+        SettingsGroupCard("尺寸微调") {
             SettingsToggleRow(title: "自动适配屏幕宽度", isOn: $store.settings.autoAdaptWidth)
 
             if !store.settings.autoAdaptWidth {
@@ -616,44 +729,9 @@ private struct AdvancedSettingsPane: View {
                 }
                 .padding(.vertical, 6)
             }
-
-            SettingsInsetDivider()
-            SettingsToggleRow(title: "悬停顶部展开", isOn: $store.settings.openOnHover)
-
-            if store.settings.openOnHover {
-                SettingsInsetDivider()
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("悬停延迟").font(.system(size: 13))
-                        Spacer()
-                        Text(String(format: "%.2f 秒", store.settings.hoverOpenDelay))
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    Slider(value: $store.settings.hoverOpenDelay, in: 0.00...0.30, step: 0.02)
-                }
-                .padding(.vertical, 6)
-            }
-
-            SettingsInsetDivider()
-            SettingsToggleRow(title: "拖入文件自动打开隔空传送", isOn: $store.settings.openOnFileDrag)
-            SettingsInsetDivider()
-            SettingsToggleRow(title: "展开时触控板轻震", isOn: $store.settings.hapticFeedback)
-            SettingsInsetDivider()
-            SettingsToggleRow(title: "全屏应用时屏蔽悬停", isOn: $store.settings.hideInFullscreen)
         }
 
-        SettingsGroupCard("顶部状态指示") {
-            SettingsToggleRow(title: "媒体播放", isOn: $store.settings.liveActivityMedia)
-            SettingsInsetDivider()
-            SettingsToggleRow(title: "相机与麦克风提示", isOn: $store.settings.liveActivityPrivacy)
-            SettingsInsetDivider()
-            SettingsToggleRow(title: "蓝牙接入提示", isOn: $store.settings.liveActivityBluetoothHUD)
-            SettingsInsetDivider()
-            SettingsToggleRow(title: "电源插拔提示", isOn: $store.settings.liveActivityPowerHUD)
-        }
-
-        SettingsGroupCard("监控与剪贴板") {
+        SettingsGroupCard("性能与存储") {
             SettingsToggleRow(title: "收起后暂停系统监控", isOn: $store.settings.statsStopWhenClosed)
 
             SettingsInsetDivider()
@@ -679,34 +757,6 @@ private struct AdvancedSettingsPane: View {
                 Stepper("\(store.settings.clipboardMaxItems) 条", value: $store.settings.clipboardMaxItems, in: 20...150, step: 10)
             }
             .padding(.vertical, 6)
-        }
-
-        SettingsGroupCard("快捷键") {
-            SettingsToggleRow(title: "启用全局快捷键", isOn: $store.settings.enableGlobalHotKeys)
-
-            if store.settings.enableGlobalHotKeys {
-                SettingsInsetDivider()
-                HStack {
-                    Text("展开 / 收起灵动岛").font(.system(size: 12.5)).foregroundStyle(.secondary)
-                    Spacer()
-                    SettingsKeycapView(keys: ["⌥", "Space"])
-                }
-                .padding(.vertical, 5)
-
-                HStack {
-                    Text("粘贴板").font(.system(size: 12.5)).foregroundStyle(.secondary)
-                    Spacer()
-                    SettingsKeycapView(keys: ["⇧", "⌘", "V"])
-                }
-                .padding(.vertical, 5)
-
-                HStack {
-                    Text("终端").font(.system(size: 12.5)).foregroundStyle(.secondary)
-                    Spacer()
-                    SettingsKeycapView(keys: ["⌃", "`"])
-                }
-                .padding(.vertical, 5)
-            }
         }
     }
 }

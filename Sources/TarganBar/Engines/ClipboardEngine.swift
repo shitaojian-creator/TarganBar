@@ -8,6 +8,8 @@
 
 import AppKit
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 enum TarganClipboardKind: String, Codable {
     case text
@@ -58,6 +60,7 @@ final class ClipboardEngine: ObservableObject {
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var ignoreNextChangeCount: Int?
     private var lockObservers: [NSObjectProtocol] = []
+    private var decodedThumbnails: [UUID: NSImage] = [:]
 
     private let persistURL: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -201,7 +204,7 @@ final class ClipboardEngine: ObservableObject {
             guard !trimmed.isEmpty else { return }
             let kind = Self.classifyText(trimmed)
             let preview = String(trimmed.replacingOccurrences(of: "\n", with: " ").prefix(120))
-            let cappedFull = str.count > 64_000 ? String(str.prefix(64_000)) : str
+            let cappedFull = str.count > 16_000 ? String(str.prefix(16_000)) : str
             let item = TarganClipboardItem(
                 id: UUID(),
                 kind: kind,
@@ -216,21 +219,22 @@ final class ClipboardEngine: ObservableObject {
             return
         }
 
-        // 3. Image (downsampled to max 512px PNG to cap RAM usage)
-        if let img = NSImage(pasteboard: pb),
-           let compressed = Self.downsampleImageToPNG(img, maxDimension: 512) {
-            let kb = max(1, compressed.count / 1024)
-            let item = TarganClipboardItem(
-                id: UUID(),
-                kind: .image,
-                previewText: "剪贴板图片 (\(Int(img.size.width))×\(Int(img.size.height)) · \(kb) KB)",
-                fullText: nil,
-                filePath: nil,
-                imageData: compressed,
-                timestamp: Date(),
-                isPinned: false
-            )
-            insertItem(item)
+        // 3. Image (ImageIO hardware thumbnail downsampling, zero full-res bitmap decode)
+        autoreleasepool {
+            if let compressed = Self.downsamplePasteboardImage(pb, maxDimension: 360) {
+                let kb = max(1, compressed.data.count / 1024)
+                let item = TarganClipboardItem(
+                    id: UUID(),
+                    kind: .image,
+                    previewText: "剪贴板图片 (\(compressed.width)×\(compressed.height) · \(kb) KB)",
+                    fullText: nil,
+                    filePath: nil,
+                    imageData: compressed.data,
+                    timestamp: Date(),
+                    isPinned: false
+                )
+                insertItem(item)
+            }
         }
     }
 
@@ -277,11 +281,56 @@ final class ClipboardEngine: ObservableObject {
     private func sortAndTrim() {
         let pinned = items.filter(\.isPinned)
         var unpinned = items.filter { !$0.isPinned }
+
+        // Cap unpinned images to at most 8 items to prevent RAM bloat
+        var imageCount = 0
+        unpinned = unpinned.filter { item in
+            guard item.kind == .image else { return true }
+            imageCount += 1
+            return imageCount <= 8
+        }
+
         let limit = max(10, min(TarganStore.shared.settings.clipboardMaxItems, 200))
         if unpinned.count > limit {
             unpinned = Array(unpinned.prefix(limit))
         }
         items = pinned + unpinned
+
+        let activeIDs = Set(items.map(\.id))
+        decodedThumbnails = decodedThumbnails.filter { activeIDs.contains($0.key) }
+    }
+
+    func thumbnail(for item: TarganClipboardItem) -> NSImage? {
+        guard item.kind == .image, let data = item.imageData else { return nil }
+        if let cached = decodedThumbnails[item.id] {
+            return cached
+        }
+        if decodedThumbnails.count >= 10 {
+            decodedThumbnails.removeAll()
+        }
+        let img: NSImage? = autoreleasepool {
+            guard let src = CGImageSourceCreateWithData(data as CFData, nil) else {
+                return NSImage(data: data)
+            }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 48
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
+                return NSImage(data: data)
+            }
+            return NSImage(cgImage: cg, size: NSSize(width: 24, height: 24))
+        }
+        if let img {
+            decodedThumbnails[item.id] = img
+        }
+        return img
+    }
+
+    func clearDecodedThumbnailCache() {
+        decodedThumbnails.removeAll()
     }
 
     // MARK: - User Actions
@@ -348,7 +397,45 @@ final class ClipboardEngine: ObservableObject {
         }
     }
 
-    private static func downsampleImageToPNG(_ image: NSImage, maxDimension: CGFloat) -> Data? {
+    private static func downsamplePasteboardImage(
+        _ pb: NSPasteboard,
+        maxDimension: CGFloat
+    ) -> (data: Data, width: Int, height: Int)? {
+        if let rawData = pb.data(forType: .png) ?? pb.data(forType: .tiff),
+           let src = CGImageSourceCreateWithData(rawData as CFData, nil) {
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+            let origW = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            let origH = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: Int(maxDimension)
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary),
+               let encoded = encodeJPEG(cg, quality: 0.78) {
+                return (encoded, origW > 0 ? origW : cg.width, origH > 0 ? origH : cg.height)
+            }
+        }
+
+        if let img = NSImage(pasteboard: pb),
+           let encoded = downsampleImageToJPEG(img, maxDimension: maxDimension) {
+            return (encoded, Int(img.size.width), Int(img.size.height))
+        }
+        return nil
+    }
+
+    private static func encodeJPEG(_ cgImage: CGImage, quality: CGFloat) -> Data? {
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, cgImage, opts as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? (out as Data) : nil
+    }
+
+    private static func downsampleImageToJPEG(_ image: NSImage, maxDimension: CGFloat) -> Data? {
         let origSize = image.size
         guard origSize.width > 0, origSize.height > 0 else { return nil }
         let ratio = min(1.0, maxDimension / max(origSize.width, origSize.height))
@@ -372,6 +459,6 @@ final class ClipboardEngine: ObservableObject {
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
         image.draw(in: NSRect(x: 0, y: 0, width: targetW, height: targetH))
         NSGraphicsContext.restoreGraphicsState()
-        return rep.representation(using: .png, properties: [:])
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.78])
     }
 }

@@ -21,6 +21,8 @@ final class TarganBarTests: XCTestCase {
         XCTAssertTrue(fallback.mouse.reverseWheel)
         XCTAssertEqual(fallback.mouse.glidePreset, .smooth)
         XCTAssertEqual(fallback.clipboardMaxItems, 50)
+        XCTAssertEqual(fallback.externalIdleStyle, .floatingPill)
+        XCTAssertEqual(fallback.externalFloatingTopOffset, 30.0, accuracy: 0.001)
     }
 
     func testMouseButtonRulesMutationAndLabels() {
@@ -199,5 +201,75 @@ final class TarganBarTests: XCTestCase {
         )
 
         XCTAssertNil(MediaControlEngine.resolveAppBundlePath(fromExecutablePath: "/usr/libexec/mediaremoted"))
+    }
+
+    @MainActor
+    func testNotchScreenMetricsAdaptationFor14And16InchAndMalformedAux() {
+        // 14-inch MacBook Pro (1512x982)
+        let m14 = TarganPanelController.computeScreenMetrics(
+            screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            safeAreaTop: 32,
+            auxLeftWidth: 656,
+            auxRightWidth: 656,
+            statusBarHeight: 32
+        )
+        XCTAssertTrue(m14.hasNotch)
+        XCTAssertEqual(m14.closedSize.width, 204, accuracy: 0.1)
+        XCTAssertEqual(m14.closedSize.height, 32, accuracy: 0.1)
+
+        // 16-inch MacBook Pro (1728x1117, 38pt notch height)
+        let m16 = TarganPanelController.computeScreenMetrics(
+            screenFrame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+            safeAreaTop: 38,
+            auxLeftWidth: 760,
+            auxRightWidth: 760,
+            statusBarHeight: 38
+        )
+        XCTAssertTrue(m16.hasNotch)
+        XCTAssertEqual(m16.closedSize.width, 212, accuracy: 0.1)
+        XCTAssertEqual(m16.closedSize.height, 38, accuracy: 0.1)
+
+        // Malformed cold-start where auxLeft/auxRight report 0: must safely fall back to 196pt instead of full screen width
+        let malformed16 = TarganPanelController.computeScreenMetrics(
+            screenFrame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+            safeAreaTop: 38,
+            auxLeftWidth: 0,
+            auxRightWidth: 0,
+            statusBarHeight: 38
+        )
+        XCTAssertTrue(malformed16.hasNotch)
+        XCTAssertEqual(malformed16.closedSize.width, 196, accuracy: 0.1)
+        XCTAssertEqual(malformed16.closedSize.height, 38, accuracy: 0.1)
+
+        // External display without physical notch
+        let ext = TarganPanelController.computeScreenMetrics(
+            screenFrame: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            safeAreaTop: 0,
+            auxLeftWidth: 0,
+            auxRightWidth: 0,
+            statusBarHeight: 24
+        )
+        XCTAssertFalse(ext.hasNotch)
+        XCTAssertEqual(ext.closedSize, CGSize(width: 192, height: 30))
+    }
+
+    func testMediaAudioPriorityFiltersRemoteDesktopAndPrefersMusicPlayer() {
+        XCTAssertTrue(MediaControlEngine.isIgnoredAudioApp(bundleID: "com.netease.uu", appName: "UU远程"))
+        XCTAssertTrue(MediaControlEngine.isIgnoredAudioApp(bundleID: "com.todesk.mac", appName: "ToDesk"))
+        XCTAssertTrue(MediaControlEngine.isIgnoredAudioApp(bundleID: "tv.parsec.www", appName: "Parsec"))
+        XCTAssertFalse(MediaControlEngine.isIgnoredAudioApp(bundleID: "com.netease.163music", appName: "网易云音乐"))
+
+        // Only UU Remote active -> returns nil (idle media HUD stays clean)
+        XCTAssertNil(MediaControlEngine.selectBestAudioCandidate([
+            (name: "UU远程", bundleID: "com.netease.uu")
+        ]))
+
+        // UU Remote + Chrome + NetEase Cloud Music -> picks NetEase Cloud Music
+        let best = MediaControlEngine.selectBestAudioCandidate([
+            (name: "UU远程", bundleID: "com.netease.uu"),
+            (name: "Google Chrome", bundleID: "com.google.Chrome"),
+            (name: "网易云音乐", bundleID: "com.netease.163music")
+        ])
+        XCTAssertEqual(best?.bundleID, "com.netease.163music")
     }
 }

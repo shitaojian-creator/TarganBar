@@ -45,19 +45,33 @@ struct NotchShellView: View {
         return 0
     }
 
-    // Concave top corners ONLY when physical cutout exists
+    private var isFloatingIsland: Bool {
+        !hasNotch && store.settings.externalIdleStyle == .floatingPill
+    }
+
+    private var floatingTopOffset: CGFloat {
+        guard isFloatingIsland else { return 0 }
+        return CGFloat(max(4, min(48, store.settings.externalFloatingTopOffset)))
+    }
+
+    // Concave top corners ONLY when physical cutout exists and wings/panel extend beyond hardware notch
     private var topRadius: CGFloat {
         guard hasNotch else { return 0 }
-        return isOpen ? 15 : 8
+        if isOpen { return 15 }
+        return hasActiveWing ? 8 : 0
     }
 
     private var collapsedWidth: CGFloat {
         if !hasNotch && !hasActiveWing {
             switch store.settings.externalIdleStyle {
+            case .floatingPill: return 168
             case .slimNotch: return 164
             case .standardNotch: return closedSize.width
             case .completelyHidden: return 176
             }
+        }
+        if isFloatingIsland {
+            return 168 + liveWingsExtraWidth
         }
         return closedSize.width + topRadius * 2 + liveWingsExtraWidth
     }
@@ -65,6 +79,7 @@ struct NotchShellView: View {
     private var collapsedHeight: CGFloat {
         if !hasNotch && !hasActiveWing {
             switch store.settings.externalIdleStyle {
+            case .floatingPill: return 30
             case .slimNotch: return 6
             case .standardNotch: return closedSize.height
             case .completelyHidden: return 4
@@ -88,6 +103,8 @@ struct NotchShellView: View {
 
     private var bottomRadius: CGFloat {
         if isOpen { return 26 }
+        if isFloatingIsland { return collapsedHeight / 2 }
+        if hasNotch && !hasActiveWing { return 10 }
         if !hasNotch && !hasActiveWing && store.settings.externalIdleStyle == .slimNotch {
             return 4
         }
@@ -99,9 +116,17 @@ struct NotchShellView: View {
     }
 
     var body: some View {
-        let shape = NotchShape(topCornerRadius: topRadius, bottomCornerRadius: bottomRadius)
+        let shape = AnyShape(
+            isFloatingIsland
+                ? AnyShape(RoundedRectangle(cornerRadius: isOpen ? 26 : collapsedHeight / 2, style: .continuous))
+                : AnyShape(NotchShape(topCornerRadius: topRadius, bottomCornerRadius: bottomRadius))
+        )
 
         VStack(spacing: 0) {
+            if floatingTopOffset > 0 {
+                Spacer().frame(height: floatingTopOffset)
+            }
+
             ZStack(alignment: .top) {
                 collapsedContent(width: collapsedWidth, height: collapsedHeight)
 
@@ -116,18 +141,20 @@ struct NotchShellView: View {
                 Group {
                     if store.isFileDragHovering {
                         shape.stroke(Color.accentColor.opacity(0.85), lineWidth: 1.5)
+                    } else if isFloatingIsland {
+                        shape.stroke(Color.white.opacity(isOpen ? 0.14 : 0.18), lineWidth: 0.5)
                     }
                 }
             )
             .shadow(
                 color: style.contactShadow.color,
-                radius: isOpen ? style.contactShadow.radius : 0,
-                y: isOpen ? style.contactShadow.offsetY : 0
+                radius: isOpen ? style.contactShadow.radius : (isFloatingIsland ? 4 : 0),
+                y: isOpen ? style.contactShadow.offsetY : (isFloatingIsland ? 2 : 0)
             )
             .shadow(
                 color: style.ambientShadow.color,
-                radius: isOpen ? style.ambientShadow.radius : 0,
-                y: isOpen ? style.ambientShadow.offsetY : 0
+                radius: isOpen ? style.ambientShadow.radius : (isFloatingIsland ? 12 : 0),
+                y: isOpen ? style.ambientShadow.offsetY : (isFloatingIsland ? 6 : 0)
             )
             .opacity(isExternalCompletelyHidden ? 0 : 1)
             .animation(motion.animation(for: isOpen ? .expanded : .collapsed), value: isOpen)
@@ -470,18 +497,11 @@ private struct HomeDashboardView: View {
     var body: some View {
         HStack(spacing: 12) {
             if store.settings.enableMedia || store.settings.enableDevices {
-                ZStack(alignment: .topTrailing) {
+                Group {
                     if store.settings.enableMedia {
                         fullMediaCard
                     } else if store.settings.enableDevices {
                         standaloneVolumeCard
-                    }
-
-                    if store.settings.enableMedia && store.settings.enableDevices && showVolumeSheet {
-                        compactVolumeBar
-                            .padding(.top, 9)
-                            .padding(.trailing, 9)
-                            .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .trailing)))
                     }
                 }
                 .frame(width: 252)
@@ -581,21 +601,31 @@ private struct HomeDashboardView: View {
                     }
                 }
 
-                VStack(spacing: 3.5) {
-                    TarganScrubberBar(progress: mediaProgress, height: 4, interactive: media.durationSeconds > 0) { ratio in
-                        media.seek(to: ratio * media.durationSeconds)
-                    }
+                // Dedicated middle slot directly below title row: swaps smoothly between scrubber and inline volume bar without overlapping any icon
+                Group {
+                    if store.settings.enableDevices && showVolumeSheet {
+                        compactVolumeBar
+                            .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                    } else {
+                        VStack(spacing: 3.5) {
+                            TarganScrubberBar(progress: mediaProgress, height: 4, interactive: media.durationSeconds > 0) { ratio in
+                                media.seek(to: ratio * media.durationSeconds)
+                            }
 
-                    HStack {
-                        Text(formatDuration(media.elapsedSeconds))
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(media.durationSeconds > 0 ? formatDuration(media.durationSeconds) : "--:--")
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            HStack {
+                                Text(formatDuration(media.elapsedSeconds))
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(media.durationSeconds > 0 ? formatDuration(media.durationSeconds) : "--:--")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .transition(.opacity)
                     }
                 }
+                .frame(height: 28, alignment: .center)
 
                 Spacer(minLength: 0)
 
@@ -692,7 +722,7 @@ private struct HomeDashboardView: View {
     }
 
     private var compactVolumeBar: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             Button {
                 cancelVolumeDismiss()
                 dev.toggleMute()
@@ -700,7 +730,7 @@ private struct HomeDashboardView: View {
                 Image(systemName: dev.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(dev.isMuted ? Color.orange : .white.opacity(0.92))
-                    .frame(width: 20, height: 20)
+                    .frame(width: 18, height: 18)
             }
             .buttonStyle(.plain)
             .help(dev.isMuted ? "取消静音" : "静音")
@@ -709,7 +739,7 @@ private struct HomeDashboardView: View {
                 cancelVolumeDismiss()
                 dev.setVolume(Float(ratio))
             }
-            .frame(width: 84)
+            .frame(maxWidth: .infinity)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { _ in
@@ -724,19 +754,19 @@ private struct HomeDashboardView: View {
 
             Text("\(Int((dev.volume * 100).rounded()))%")
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.80))
-                .frame(width: 30, alignment: .trailing)
+                .foregroundStyle(.white.opacity(0.84))
+                .frame(width: 32, alignment: .trailing)
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, 5.5)
+        .padding(.vertical, 4.5)
+        .frame(maxWidth: .infinity)
         .background(
             Capsule(style: .continuous)
-                .fill(Color(white: 0.08).opacity(0.96))
-                .shadow(color: .black.opacity(0.48), radius: 10, y: 4)
+                .fill(Color.white.opacity(0.10))
         )
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.5)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
         )
         .onHover { hovering in
             isHoveringVolumeBar = hovering
@@ -798,7 +828,7 @@ private struct HomeDashboardView: View {
                 ForEach(clipboard.items.prefix(3)) { item in
                     let isCopied = (copiedItemID == item.id)
                     HStack(spacing: 6) {
-                        if item.kind == .image, let data = item.imageData, let thumb = NSImage(data: data) {
+                        if let thumb = clipboard.thumbnail(for: item) {
                             Image(nsImage: thumb)
                                 .resizable()
                                 .aspectRatio(contentMode: .fill)

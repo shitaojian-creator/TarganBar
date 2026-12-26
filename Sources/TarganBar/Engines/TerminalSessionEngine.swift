@@ -7,6 +7,7 @@
 //
 
 import AppKit
+import Darwin
 import Foundation
 import SwiftTerm
 import SwiftUI
@@ -17,10 +18,14 @@ final class TerminalSessionEngine: ObservableObject {
 
     @Published private(set) var isSessionActive: Bool = false
     private(set) var terminalView: LocalProcessTerminalView?
+    private var idleReclaimWorkItem: DispatchWorkItem?
 
     private init() {}
 
     func ensureTerminalView() -> LocalProcessTerminalView {
+        idleReclaimWorkItem?.cancel()
+        idleReclaimWorkItem = nil
+
         if let existing = terminalView {
             applyTheme(to: existing)
             return existing
@@ -59,6 +64,8 @@ final class TerminalSessionEngine: ObservableObject {
     }
 
     func terminateSession() {
+        idleReclaimWorkItem?.cancel()
+        idleReclaimWorkItem = nil
         if let view = terminalView {
             view.terminate()
         }
@@ -66,12 +73,26 @@ final class TerminalSessionEngine: ObservableObject {
         isSessionActive = false
     }
 
+    func scheduleIdleReclaimIfClosed(isOpen: Bool) {
+        idleReclaimWorkItem?.cancel()
+        idleReclaimWorkItem = nil
+        guard !isOpen, terminalView != nil else { return }
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !TarganStore.shared.isOpen else { return }
+            self.terminateSession()
+            malloc_zone_pressure_relief(nil, 0)
+        }
+        idleReclaimWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120.0, execute: work)
+    }
+
     private func applyTheme(to view: LocalProcessTerminalView) {
         view.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
         view.nativeBackgroundColor = NSColor(calibratedRed: 0.03, green: 0.04, blue: 0.07, alpha: 0.96)
         view.nativeForegroundColor = NSColor(calibratedRed: 0.91, green: 0.95, blue: 1.0, alpha: 1.0)
         view.caretColor = NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 1.0)
-        view.getTerminal().changeHistorySize(500)
+        view.getTerminal().changeHistorySize(300)
     }
 }
 
