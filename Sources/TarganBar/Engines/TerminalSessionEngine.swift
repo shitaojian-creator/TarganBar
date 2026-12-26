@@ -17,6 +17,7 @@ final class TerminalSessionEngine: ObservableObject {
     static let shared = TerminalSessionEngine()
 
     @Published private(set) var isSessionActive: Bool = false
+    @Published private(set) var sessionVersion: Int = 0
     private(set) var terminalView: LocalProcessTerminalView?
     private var idleReclaimWorkItem: DispatchWorkItem?
 
@@ -51,6 +52,7 @@ final class TerminalSessionEngine: ObservableObject {
 
         terminalView = view
         isSessionActive = true
+        sessionVersion &+= 1
         return view
     }
 
@@ -109,6 +111,8 @@ extension TerminalSessionEngine: LocalProcessTerminalViewDelegate {
 }
 
 struct SwiftTermHostView: NSViewRepresentable {
+    let sessionVersion: Int
+
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
         let termView = TerminalSessionEngine.shared.ensureTerminalView()
@@ -118,5 +122,13 @@ struct SwiftTermHostView: NSViewRepresentable {
         return container
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {}
+    func updateNSView(_ nsView: NSView, context: Context) {
+        let termView = TerminalSessionEngine.shared.ensureTerminalView()
+        if nsView.subviews.first !== termView {
+            nsView.subviews.forEach { $0.removeFromSuperview() }
+            termView.frame = nsView.bounds
+            termView.autoresizingMask = [.width, .height]
+            nsView.addSubview(termView)
+        }
+    }
 }

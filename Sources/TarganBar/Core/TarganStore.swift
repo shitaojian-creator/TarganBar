@@ -152,8 +152,6 @@ enum TarganMouseAction: String, Codable, CaseIterable, Identifiable, Hashable {
     case spaceLeft
     case spaceRight
 
-    static var quickCases: [TarganMouseAction] { allCases }
-
     var id: String { rawValue }
 
     var label: String {

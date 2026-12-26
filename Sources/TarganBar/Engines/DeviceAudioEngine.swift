@@ -36,6 +36,7 @@ final class DeviceAudioEngine: NSObject, ObservableObject {
     private var defaultOutputID: AudioDeviceID = kAudioObjectUnknown
     private var listenedOutputID: AudioDeviceID = kAudioObjectUnknown
     private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
+    private var systemAudioListenerBlock: AudioObjectPropertyListenerBlock?
     private var btConnectNotification: IOBluetoothUserNotification?
     private var isStarted = false
 
@@ -53,7 +54,24 @@ final class DeviceAudioEngine: NSObject, ObservableObject {
     }
 
     func stop() {
+        isStarted = false
         removeVolumeListeners()
+        if let block = systemAudioListenerBlock {
+            let sys = AudioObjectID(kAudioObjectSystemObject)
+            var devAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var defAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(sys, &devAddr, DispatchQueue.main, block)
+            AudioObjectRemovePropertyListenerBlock(sys, &defAddr, DispatchQueue.main, block)
+            systemAudioListenerBlock = nil
+        }
         btConnectNotification?.unregister()
         btConnectNotification = nil
     }
@@ -227,6 +245,7 @@ final class DeviceAudioEngine: NSObject, ObservableObject {
                 self?.refreshAudioOutputs()
             }
         }
+        systemAudioListenerBlock = block
         AudioObjectAddPropertyListenerBlock(sys, &devAddr, DispatchQueue.main, block)
         AudioObjectAddPropertyListenerBlock(sys, &defAddr, DispatchQueue.main, block)
     }

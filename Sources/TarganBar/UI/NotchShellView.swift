@@ -760,7 +760,7 @@ private struct HomeDashboardView: View {
             .buttonStyle(.plain)
             .help(dev.isMuted ? "取消静音" : "静音")
 
-            TarganScrubberBar(progress: Double(dev.volume), height: 5.5, interactive: true) { ratio in
+            TarganScrubberBar(progress: Double(dev.volume), height: 5.5, interactive: true, continuous: true) { ratio in
                 cancelVolumeDismiss()
                 dev.setVolume(Float(ratio))
             }

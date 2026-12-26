@@ -20,7 +20,7 @@ struct AirDropTabView: View {
                     Image(systemName: "tray.and.arrow.down")
                         .font(.system(size: 22, weight: .light))
                         .foregroundStyle(.white.opacity(0.75))
-                    Text("将文件或文件夹拖至顶部额头")
+                    Text("将文件或文件夹拖至顶部灵动岛")
                         .font(.system(size: 12.5, weight: .medium))
                     Text("拖入文件以隔空投送或局域网传输")
                         .font(.system(size: 11))
@@ -582,20 +582,51 @@ struct DevicesTabView: View {
 
 struct TerminalTabView: View {
     @ObservedObject private var terminal = TerminalSessionEngine.shared
+    @State private var closedByUser = false
 
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 12) {
                 Text("终端").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                 Spacer()
-                Button("清屏") { terminal.clearScreen() }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.white.opacity(0.82))
-                Button("重启") { terminal.restartSession() }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.white.opacity(0.82))
-                Button("关闭") { terminal.terminateSession() }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Color.pink)
+                if terminal.isSessionActive || !closedByUser {
+                    Button("清屏") { terminal.clearScreen() }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.white.opacity(0.82))
+                    Button("重启") {
+                        closedByUser = false
+                        terminal.restartSession()
+                    }
+                    .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.white.opacity(0.82))
+                    Button("关闭") {
+                        closedByUser = true
+                        terminal.terminateSession()
+                    }
+                    .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Color.pink)
+                }
             }
 
-            SwiftTermHostView()
-                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
+            if closedByUser && !terminal.isSessionActive {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Text("终端会话已关闭").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Button("重新打开终端") {
+                        closedByUser = false
+                        _ = terminal.ensureTerminalView()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Capsule(style: .continuous).fill(Color.white))
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .targanCardSurface(cornerRadius: 13)
+            } else {
+                SwiftTermHostView(sessionVersion: terminal.sessionVersion)
+                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
+            }
         }
     }
 }

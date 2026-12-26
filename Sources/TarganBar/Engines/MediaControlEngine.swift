@@ -13,6 +13,7 @@ import AppKit
 import CoreAudio
 import Darwin
 import Foundation
+import ImageIO
 
 // MARK: - MediaRemote Dynamic Bridge
 
@@ -168,6 +169,8 @@ final class MediaControlEngine: ObservableObject {
             MediaRemoteBridge.shared.unregisterNotifications?()
         }
 
+        bridgeRefreshWorkItem?.cancel()
+        bridgeRefreshWorkItem = nil
         removeAudioProcessListeners()
         stopProgressTimer()
     }
@@ -782,7 +785,9 @@ final class MediaControlEngine: ObservableObject {
            app.activationPolicy == .regular,
            let name = app.localizedName {
             let bid = app.bundleIdentifier ?? fallbackBundleID
-            return AudioProcessInfo(name: name, bundleID: bid, icon: app.icon)
+            let icon = app.bundleURL.map { cachedIcon(forAppPath: $0.path) }
+                ?? iconForBundleID(bid)
+            return AudioProcessInfo(name: name, bundleID: bid, icon: icon)
         }
 
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
@@ -963,24 +968,17 @@ final class MediaControlEngine: ObservableObject {
     }
 
     private nonisolated static func downsampleArtwork(_ data: Data, maxSide: CGFloat) -> NSImage? {
-        guard let image = NSImage(data: data),
-              image.size.width > 0,
-              image.size.height > 0 else { return nil }
-        let ratio = min(1.0, maxSide / max(image.size.width, image.size.height))
-        let w = max(1, Int((image.size.width * ratio).rounded()))
-        let h = max(1, Int((image.size.height * ratio).rounded()))
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-        ) else { return nil }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        image.draw(in: NSRect(x: 0, y: 0, width: w, height: h))
-        NSGraphicsContext.restoreGraphicsState()
-        let out = NSImage(size: NSSize(width: w, height: h))
-        out.addRepresentation(rep)
-        return out
+        autoreleasepool {
+            guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: Int(maxSide)
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
     }
 }
 

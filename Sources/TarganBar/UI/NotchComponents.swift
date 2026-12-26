@@ -11,6 +11,7 @@ struct TarganScrubberBar: View {
     let progress: Double
     var height: CGFloat = 4
     var interactive: Bool = true
+    var continuous: Bool = false
     var onSeek: ((Double) -> Void)? = nil
 
     @State private var isHovering = false
@@ -43,7 +44,11 @@ struct TarganScrubberBar: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         guard interactive, geo.size.width > 1 else { return }
-                        dragProgress = min(1.0, max(0.0, value.location.x / geo.size.width))
+                        let ratio = min(1.0, max(0.0, value.location.x / geo.size.width))
+                        dragProgress = ratio
+                        if continuous {
+                            onSeek?(ratio)
+                        }
                     }
                     .onEnded { value in
                         guard interactive, geo.size.width > 1 else { return }
@@ -125,7 +130,7 @@ struct TarganVolumeControlBar: View {
             }
             .buttonStyle(.plain)
 
-            TarganScrubberBar(progress: Double(dev.volume), height: 4, interactive: true) { ratio in
+            TarganScrubberBar(progress: Double(dev.volume), height: 4, interactive: true, continuous: true) { ratio in
                 dev.setVolume(Float(ratio))
             }
 

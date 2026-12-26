@@ -523,7 +523,7 @@ private struct IslandSettingsPane: View {
     }
 }
 
-// MARK: - 2. Mouse Pane
+// MARK: - 3. Mouse Pane
 
 private struct MouseSettingsPane: View {
     @ObservedObject private var store = TarganStore.shared
@@ -554,7 +554,7 @@ private struct MouseSettingsPane: View {
                             NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
                         }
                         .buttonStyle(.bordered)
-                        Button("刷新") { manager.forceRecheck() }
+                        Button("刷新") { manager.sync() }
                             .buttonStyle(.bordered)
                     }
                     .controlSize(.small)
@@ -614,7 +614,7 @@ private struct MouseSettingsPane: View {
                                 .frame(minWidth: 112, alignment: .leading)
                             Spacer()
                             Picker("", selection: $rule.action) {
-                                ForEach(TarganMouseAction.quickCases) { act in
+                                ForEach(TarganMouseAction.allCases) { act in
                                     Text(act.label).tag(act)
                                 }
                             }
@@ -659,7 +659,7 @@ private struct MouseSettingsPane: View {
                     }
 
                     Picker("动作", selection: $newButtonAction) {
-                        ForEach(TarganMouseAction.quickCases) { act in
+                        ForEach(TarganMouseAction.allCases) { act in
                             Text(act.label).tag(act)
                         }
                     }
@@ -767,7 +767,7 @@ private struct AdvancedSettingsPane: View {
     }
 }
 
-// MARK: - 4. About Pane
+// MARK: - 5. About Pane
 
 private struct AboutTarganBarPane: View {
     @State private var showLicenses = false

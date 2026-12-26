@@ -31,6 +31,10 @@ final class LiveActivityEngine: ObservableObject {
 
     private var trackedCameraIDs: [CMIOObjectID] = []
     private var trackedMicIDs: [AudioDeviceID] = []
+    private var cameraSystemBlock: CMIOObjectPropertyListenerBlock?
+    private var cameraDeviceBlock: CMIOObjectPropertyListenerBlock?
+    private var micSystemBlock: AudioObjectPropertyListenerBlock?
+    private var micDeviceBlock: AudioObjectPropertyListenerBlock?
 
     private init() {}
 
@@ -43,6 +47,7 @@ final class LiveActivityEngine: ObservableObject {
     }
 
     func stop() {
+        isStarted = false
         bluetoothHUDTimer?.cancel()
         bluetoothHUDTimer = nil
         powerHUDTimer?.cancel()
@@ -51,6 +56,50 @@ final class LiveActivityEngine: ObservableObject {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
             powerRunLoopSource = nil
         }
+
+        if let block = cameraSystemBlock {
+            var camSysAddr = CMIOObjectPropertyAddress(
+                mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
+                mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+                mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+            )
+            CMIOObjectRemovePropertyListenerBlock(CMIOObjectID(kCMIOObjectSystemObject), &camSysAddr, DispatchQueue.main, block)
+            cameraSystemBlock = nil
+        }
+        if let block = cameraDeviceBlock {
+            var camRunAddr = CMIOObjectPropertyAddress(
+                mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyDeviceIsRunningSomewhere),
+                mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeWildcard),
+                mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementWildcard)
+            )
+            for id in trackedCameraIDs {
+                CMIOObjectRemovePropertyListenerBlock(id, &camRunAddr, DispatchQueue.main, block)
+            }
+            cameraDeviceBlock = nil
+        }
+        trackedCameraIDs.removeAll()
+
+        if let block = micSystemBlock {
+            var micSysAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &micSysAddr, DispatchQueue.main, block)
+            micSystemBlock = nil
+        }
+        if let block = micDeviceBlock {
+            var micRunAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            for id in trackedMicIDs {
+                AudioObjectRemovePropertyListenerBlock(id, &micRunAddr, DispatchQueue.main, block)
+            }
+            micDeviceBlock = nil
+        }
+        trackedMicIDs.removeAll()
     }
 
     func showBluetoothHUD(deviceName: String, batteryText: String?) {
@@ -76,15 +125,22 @@ final class LiveActivityEngine: ObservableObject {
     // MARK: - CoreMediaIO Camera Privacy
 
     private func setupCameraPrivacyListener() {
+        let sysBlock: CMIOObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.refreshCameras() }
+        }
+        let devBlock: CMIOObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.evaluateCameraState() }
+        }
+        cameraSystemBlock = sysBlock
+        cameraDeviceBlock = devBlock
+
         refreshCameras()
         var addr = CMIOObjectPropertyAddress(
             mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
             mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
             mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
         )
-        CMIOObjectAddPropertyListenerBlock(CMIOObjectID(kCMIOObjectSystemObject), &addr, DispatchQueue.main) { [weak self] _, _ in
-            Task { @MainActor [weak self] in self?.refreshCameras() }
-        }
+        CMIOObjectAddPropertyListenerBlock(CMIOObjectID(kCMIOObjectSystemObject), &addr, DispatchQueue.main, sysBlock)
     }
 
     private func refreshCameras() {
@@ -97,6 +153,7 @@ final class LiveActivityEngine: ObservableObject {
         var used: UInt32 = 0
         guard CMIOObjectGetPropertyDataSize(CMIOObjectID(kCMIOObjectSystemObject), &addr, 0, nil, &size) == OSStatus(kCMIOHardwareNoError),
               size > 0 else {
+            trackedCameraIDs.removeAll()
             isCameraActive = false
             return
         }
@@ -106,17 +163,21 @@ final class LiveActivityEngine: ObservableObject {
             return
         }
 
-        for id in ids where !trackedCameraIDs.contains(id) {
-            trackedCameraIDs.append(id)
-            var runAddr = CMIOObjectPropertyAddress(
-                mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyDeviceIsRunningSomewhere),
-                mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeWildcard),
-                mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementWildcard)
-            )
-            CMIOObjectAddPropertyListenerBlock(id, &runAddr, DispatchQueue.main) { [weak self] _, _ in
-                Task { @MainActor [weak self] in self?.evaluateCameraState() }
+        var runAddr = CMIOObjectPropertyAddress(
+            mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyDeviceIsRunningSomewhere),
+            mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeWildcard),
+            mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementWildcard)
+        )
+        let currentSet = Set(ids)
+        if let devBlock = cameraDeviceBlock {
+            for oldID in trackedCameraIDs where !currentSet.contains(oldID) {
+                CMIOObjectRemovePropertyListenerBlock(oldID, &runAddr, DispatchQueue.main, devBlock)
+            }
+            for id in ids where !trackedCameraIDs.contains(id) {
+                CMIOObjectAddPropertyListenerBlock(id, &runAddr, DispatchQueue.main, devBlock)
             }
         }
+        trackedCameraIDs = ids
         evaluateCameraState()
     }
 
@@ -143,15 +204,22 @@ final class LiveActivityEngine: ObservableObject {
     // MARK: - CoreAudio Microphone Privacy
 
     private func setupMicPrivacyListener() {
+        let sysBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.refreshMics() }
+        }
+        let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.evaluateMicState() }
+        }
+        micSystemBlock = sysBlock
+        micDeviceBlock = devBlock
+
         refreshMics()
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main) { [weak self] _, _ in
-            Task { @MainActor [weak self] in self?.refreshMics() }
-        }
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, sysBlock)
     }
 
     private func refreshMics() {
@@ -162,14 +230,19 @@ final class LiveActivityEngine: ObservableObject {
         )
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
-              size > 0 else { return }
+              size > 0 else {
+            trackedMicIDs.removeAll()
+            isMicrophoneActive = false
+            return
+        }
         let count = Int(size) / MemoryLayout<AudioDeviceID>.size
         var ids = [AudioDeviceID](repeating: 0, count: count)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
             return
         }
 
-        for id in ids where !trackedMicIDs.contains(id) {
+        var activeInputMics: [AudioDeviceID] = []
+        for id in ids {
             var inAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyStreamConfiguration,
                 mScope: kAudioDevicePropertyScopeInput,
@@ -181,26 +254,33 @@ final class LiveActivityEngine: ObservableObject {
             defer { raw.deallocate() }
             guard AudioObjectGetPropertyData(id, &inAddr, 0, nil, &inSize, raw) == noErr else { continue }
             let abl = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
-            let channels = abl.reduce(0) { $0 + Int($1.mNumberChannels) }
-            guard channels > 0 else { continue }
-
-            trackedMicIDs.append(id)
-            var runAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectAddPropertyListenerBlock(id, &runAddr, DispatchQueue.main) { [weak self] _, _ in
-                Task { @MainActor [weak self] in self?.evaluateMicState() }
+            if abl.reduce(0, { $0 + Int($1.mNumberChannels) }) > 0 {
+                activeInputMics.append(id)
             }
         }
+
+        var runAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let nextSet = Set(activeInputMics)
+        if let devBlock = micDeviceBlock {
+            for oldID in trackedMicIDs where !nextSet.contains(oldID) {
+                AudioObjectRemovePropertyListenerBlock(oldID, &runAddr, DispatchQueue.main, devBlock)
+            }
+            for id in activeInputMics where !trackedMicIDs.contains(id) {
+                AudioObjectAddPropertyListenerBlock(id, &runAddr, DispatchQueue.main, devBlock)
+            }
+        }
+        trackedMicIDs = activeInputMics
         evaluateMicState()
     }
 
     private func evaluateMicState() {
         var runAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-            mScope: kAudioObjectPropertyScopeGlobal,
+            mScope: kAudioDevicePropertyScopeInput,
             mElement: kAudioObjectPropertyElementMain
         )
         var anyRunning = false

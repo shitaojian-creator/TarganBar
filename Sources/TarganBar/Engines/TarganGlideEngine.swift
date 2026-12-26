@@ -780,8 +780,15 @@ final class TarganMouseManager: ObservableObject {
     }
 
     func stop() {
+        started = false
         permissionTimer?.invalidate()
         permissionTimer = nil
+        cancellables.removeAll()
+        for obs in observers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            NotificationCenter.default.removeObserver(obs)
+        }
+        observers.removeAll()
         core.setButtonCapture(nil)
         isCapturingButton = false
         core.stop()
@@ -802,10 +809,6 @@ final class TarganMouseManager: ObservableObject {
     func cancelButtonCapture() {
         core.setButtonCapture(nil)
         isCapturingButton = false
-    }
-
-    func forceRecheck() {
-        sync()
     }
 
     func sync() {
