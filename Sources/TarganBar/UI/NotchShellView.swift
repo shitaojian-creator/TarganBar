@@ -549,10 +549,12 @@ private struct HomeDashboardView: View {
                         Text(media.title)
                             .font(.system(size: 13.5, weight: .semibold))
                             .lineLimit(1)
-                        Text(media.artist)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if !media.artist.isEmpty {
+                            Text(media.artist)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 

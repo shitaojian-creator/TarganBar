@@ -19,10 +19,10 @@ import Foundation
 private final class MediaRemoteBridge {
     typealias RegisterFn = @convention(c) (DispatchQueue) -> Void
     typealias UnregisterFn = @convention(c) () -> Void
-    typealias GetInfoFn = @convention(c) (DispatchQueue, @escaping (CFDictionary?) -> Void) -> Void
-    typealias GetIsPlayingFn = @convention(c) (DispatchQueue, @escaping (Bool) -> Void) -> Void
-    typealias GetClientFn = @convention(c) (DispatchQueue, @escaping (AnyObject?) -> Void) -> Void
-    typealias ClientStrFn = @convention(c) (AnyObject) -> CFString?
+    typealias GetInfoFn = @convention(c) (DispatchQueue, @escaping @convention(block) (CFDictionary?) -> Void) -> Void
+    typealias GetIsPlayingFn = @convention(c) (DispatchQueue, @escaping @convention(block) (Bool) -> Void) -> Void
+    typealias GetClientFn = @convention(c) (DispatchQueue, @escaping @convention(block) (UnsafeRawPointer?) -> Void) -> Void
+    typealias ClientStrFn = @convention(c) (UnsafeRawPointer) -> Unmanaged<CFString>?
     typealias SendCmdFn = @convention(c) (UInt32, CFDictionary?) -> Bool
     typealias SetElapsedFn = @convention(c) (Double) -> Void
 
@@ -55,9 +55,11 @@ private final class MediaRemoteBridge {
         }
 
         func notifName(_ symbol: String, fallback: String) -> Notification.Name {
-            guard let h, let ptr = dlsym(h, symbol) else { return Notification.Name(fallback) }
-            let cfPtr = ptr.assumingMemoryBound(to: CFString.self)
-            return Notification.Name(cfPtr.pointee as String)
+            guard let h, let ptr = dlsym(h, symbol),
+                  let cfStr = ptr.assumingMemoryBound(to: Unmanaged<CFString>?.self).pointee?.takeUnretainedValue() else {
+                return Notification.Name(fallback)
+            }
+            return Notification.Name(cfStr as String)
         }
 
         registerNotifications = sym("MRMediaRemoteRegisterForNowPlayingNotifications", as: RegisterFn.self)
@@ -94,7 +96,7 @@ final class MediaControlEngine: ObservableObject {
     static let shared = MediaControlEngine()
 
     @Published private(set) var title: String = "未在播放"
-    @Published private(set) var artist: String = "支持浏览器、Apple Music 与全局音频"
+    @Published private(set) var artist: String = ""
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var elapsedSeconds: Double = 0
     @Published private(set) var durationSeconds: Double = 0
@@ -165,6 +167,14 @@ final class MediaControlEngine: ObservableObject {
     }
 
     func syncTimerWithVisibility(isOpen: Bool, isMediaTab: Bool) {
+        if isOpen && isMediaTab {
+            refreshFromMediaRemote()
+            refreshAudioProcessActivity()
+        }
+        updateProgressTimerState(isOpen: isOpen, isMediaTab: isMediaTab)
+    }
+
+    private func updateProgressTimerState(isOpen: Bool, isMediaTab: Bool) {
         if isPlaying && isOpen && isMediaTab {
             startProgressTimer()
         } else {
@@ -262,26 +272,46 @@ final class MediaControlEngine: ObservableObject {
         let mr = MediaRemoteBridge.shared
         guard mr.isAvailable else { return }
 
-        mr.getNowPlayingInfo?(DispatchQueue.main) { [weak self] cfDict in
-            let info = cfDict as? [String: Any] ?? [:]
-            mr.getIsPlaying?(DispatchQueue.main) { [weak self] playing in
-                mr.getNowPlayingClient?(DispatchQueue.main) { [weak self] clientObj in
-                    var clientBID: String?
-                    var clientName: String?
-                    if let obj = clientObj {
-                        clientBID = mr.clientBundleID?(obj) as String?
-                        clientName = mr.clientDisplayName?(obj) as String?
-                    }
-                    Task { @MainActor [weak self] in
-                        self?.applyMediaRemoteSnapshot(
-                            info: info,
-                            playing: playing,
-                            clientBundleID: clientBID,
-                            clientName: clientName
-                        )
-                    }
-                }
+        let group = DispatchGroup()
+        var info: [String: Any] = [:]
+        var playing = false
+        var clientBID: String?
+        var clientName: String?
+
+        if let getInfo = mr.getNowPlayingInfo {
+            group.enter()
+            getInfo(DispatchQueue.main) { cfDict in
+                info = (cfDict as? [String: Any]) ?? [:]
+                group.leave()
             }
+        }
+
+        if let getIsPlaying = mr.getIsPlaying {
+            group.enter()
+            getIsPlaying(DispatchQueue.main) { state in
+                playing = state
+                group.leave()
+            }
+        }
+
+        if let getClient = mr.getNowPlayingClient {
+            group.enter()
+            getClient(DispatchQueue.main) { clientPtr in
+                if let ptr = clientPtr {
+                    clientBID = mr.clientBundleID?(ptr)?.takeUnretainedValue() as String?
+                    clientName = mr.clientDisplayName?(ptr)?.takeUnretainedValue() as String?
+                }
+                group.leave()
+            }
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            self?.applyMediaRemoteSnapshot(
+                info: info,
+                playing: playing,
+                clientBundleID: clientBID,
+                clientName: clientName
+            )
         }
     }
 
@@ -471,13 +501,16 @@ final class MediaControlEngine: ObservableObject {
     // MARK: - Unified State Reconciliation
 
     private func reconcileDisplayState() {
-        if mediaRemoteHasTitle && (mediaRemoteIsPlaying || activeAudioApp == nil) {
-            isPlaying = mediaRemoteIsPlaying
+        let sameClientAsAudio = (mediaRemoteBundleID != nil && mediaRemoteBundleID == activeAudioApp?.bundleID)
+        let effectivePlaying = mediaRemoteIsPlaying || (activeAudioApp != nil)
+
+        if mediaRemoteHasTitle && (mediaRemoteIsPlaying || activeAudioApp == nil || sameClientAsAudio) {
+            isPlaying = effectivePlaying
             title = mediaRemoteTitle
             let resolvedClientName = mediaRemoteClientName
                 ?? activeAudioApp?.name
                 ?? displayName(forBundleID: mediaRemoteBundleID)
-            artist = !mediaRemoteArtist.isEmpty ? mediaRemoteArtist : (resolvedClientName ?? "正在播放")
+            artist = !mediaRemoteArtist.isEmpty ? mediaRemoteArtist : (resolvedClientName ?? "")
             durationSeconds = mediaRemoteDuration
             elapsedSeconds = mediaRemoteElapsed
             artwork = mediaRemoteArtwork
@@ -500,7 +533,7 @@ final class MediaControlEngine: ObservableObject {
         } else {
             isPlaying = false
             title = "未在播放"
-            artist = "支持浏览器、Apple Music 与全局音频"
+            artist = ""
             durationSeconds = 0
             elapsedSeconds = 0
             artwork = nil
@@ -509,7 +542,7 @@ final class MediaControlEngine: ObservableObject {
         }
 
         let store = TarganStore.shared
-        syncTimerWithVisibility(isOpen: store.isOpen, isMediaTab: store.selectedTab == .home)
+        updateProgressTimerState(isOpen: store.isOpen, isMediaTab: store.selectedTab == .home)
     }
 
     // MARK: - Legacy Music & Spotify Listeners (Fallback if MediaRemote unavailable)
