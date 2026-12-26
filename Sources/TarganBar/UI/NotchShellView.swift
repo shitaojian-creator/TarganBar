@@ -224,6 +224,12 @@ struct NotchShellView: View {
                     .aspectRatio(contentMode: .fill)
                     .frame(width: 18, height: 18)
                     .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            } else if let appIcon = media.sourceAppIcon {
+                Image(nsImage: appIcon)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 18, height: 18)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
             } else {
                 Image(systemName: "music.note")
                     .font(.system(size: 11, weight: .semibold))
@@ -514,6 +520,18 @@ private struct HomeDashboardView: View {
                     Group {
                         if let art = media.artwork {
                             Image(nsImage: art).resizable().aspectRatio(contentMode: .fill)
+                        } else if let appIcon = media.sourceAppIcon {
+                            LinearGradient(
+                                colors: [Color(red: 0.16, green: 0.18, blue: 0.28), Color(red: 0.09, green: 0.11, blue: 0.18)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            .overlay(
+                                Image(nsImage: appIcon)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: 36, height: 36)
+                            )
                         } else {
                             LinearGradient(
                                 colors: [Color(red: 0.24, green: 0.16, blue: 0.42), Color(red: 0.10, green: 0.16, blue: 0.30)],

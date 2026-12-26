@@ -153,4 +153,51 @@ final class TarganBarTests: XCTestCase {
         }
         XCTAssertTrue(shelf.items.isEmpty)
     }
+
+    func testMediaLiveElapsedCalculation() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let fiveSecAgo = now.addingTimeInterval(-5.0)
+
+        // Playing at 1x advances 5 seconds and clamps at duration
+        XCTAssertEqual(
+            MediaControlEngine.computeLiveElapsed(baseElapsed: 100, duration: 200, playbackRate: 1.0, timestamp: fiveSecAgo, now: now, isPlaying: true),
+            105,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            MediaControlEngine.computeLiveElapsed(baseElapsed: 198, duration: 200, playbackRate: 1.0, timestamp: fiveSecAgo, now: now, isPlaying: true),
+            200,
+            accuracy: 0.001
+        )
+
+        // Paused does not advance
+        XCTAssertEqual(
+            MediaControlEngine.computeLiveElapsed(baseElapsed: 42, duration: 200, playbackRate: 1.0, timestamp: fiveSecAgo, now: now, isPlaying: false),
+            42,
+            accuracy: 0.001
+        )
+
+        // Negative values clamp to zero
+        XCTAssertEqual(
+            MediaControlEngine.computeLiveElapsed(baseElapsed: -10, duration: 0, playbackRate: 1.0, timestamp: nil, now: now, isPlaying: true),
+            0,
+            accuracy: 0.001
+        )
+    }
+
+    func testHostAppBundlePathResolution() {
+        let chromeHelper = "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/132.0/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
+        XCTAssertEqual(
+            MediaControlEngine.resolveAppBundlePath(fromExecutablePath: chromeHelper),
+            "/Applications/Google Chrome.app"
+        )
+
+        let safariExec = "/Applications/Safari.app/Contents/MacOS/Safari"
+        XCTAssertEqual(
+            MediaControlEngine.resolveAppBundlePath(fromExecutablePath: safariExec),
+            "/Applications/Safari.app"
+        )
+
+        XCTAssertNil(MediaControlEngine.resolveAppBundlePath(fromExecutablePath: "/usr/libexec/mediaremoted"))
+    }
 }

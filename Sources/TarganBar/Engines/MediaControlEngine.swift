@@ -2,68 +2,165 @@
 //  MediaControlEngine.swift
 //  TarganBar
 //
-//  Zero-child-process media controller:
-//  - Subscribes to Apple Music & Spotify DistributedNotifications (0 polling when idle/paused)
-//  - Falls back to native HID system media keys (Play/Next/Previous) for web browsers & other players
+//  Event-driven dual-channel media & browser audio monitor:
+//  1. MediaRemote bridge: captures NowPlaying metadata, artwork, duration, elapsed time,
+//     playing state & client app from Chrome, Safari, Arc, Edge, Music, Spotify, etc.
+//  2. CoreAudio ProcessObjectList (macOS 14.2+): fallback detector for any active audio
+//     output process (e.g. web streams/calls without MediaSession), zero polling.
 //
 
 import AppKit
+import CoreAudio
+import Darwin
 import Foundation
+
+// MARK: - MediaRemote Dynamic Bridge
+
+private final class MediaRemoteBridge {
+    typealias RegisterFn = @convention(c) (DispatchQueue) -> Void
+    typealias UnregisterFn = @convention(c) () -> Void
+    typealias GetInfoFn = @convention(c) (DispatchQueue, @escaping (CFDictionary?) -> Void) -> Void
+    typealias GetIsPlayingFn = @convention(c) (DispatchQueue, @escaping (Bool) -> Void) -> Void
+    typealias GetClientFn = @convention(c) (DispatchQueue, @escaping (AnyObject?) -> Void) -> Void
+    typealias ClientStrFn = @convention(c) (AnyObject) -> CFString?
+    typealias SendCmdFn = @convention(c) (UInt32, CFDictionary?) -> Bool
+    typealias SetElapsedFn = @convention(c) (Double) -> Void
+
+    static let shared = MediaRemoteBridge()
+
+    let isAvailable: Bool
+    let registerNotifications: RegisterFn?
+    let unregisterNotifications: UnregisterFn?
+    let getNowPlayingInfo: GetInfoFn?
+    let getIsPlaying: GetIsPlayingFn?
+    let getNowPlayingClient: GetClientFn?
+    let clientBundleID: ClientStrFn?
+    let clientDisplayName: ClientStrFn?
+    let sendCommand: SendCmdFn?
+    let setElapsedTime: SetElapsedFn?
+
+    let infoDidChangeNotification: Notification.Name
+    let isPlayingDidChangeNotification: Notification.Name
+    let clientDidChangeNotification: Notification.Name
+
+    private var handle: UnsafeMutableRawPointer?
+
+    private init() {
+        let h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY)
+        handle = h
+
+        func sym<T>(_ name: String, as type: T.Type) -> T? {
+            guard let h, let ptr = dlsym(h, name) else { return nil }
+            return unsafeBitCast(ptr, to: type)
+        }
+
+        func notifName(_ symbol: String, fallback: String) -> Notification.Name {
+            guard let h, let ptr = dlsym(h, symbol) else { return Notification.Name(fallback) }
+            let cfPtr = ptr.assumingMemoryBound(to: CFString.self)
+            return Notification.Name(cfPtr.pointee as String)
+        }
+
+        registerNotifications = sym("MRMediaRemoteRegisterForNowPlayingNotifications", as: RegisterFn.self)
+        unregisterNotifications = sym("MRMediaRemoteUnregisterForNowPlayingNotifications", as: UnregisterFn.self)
+        getNowPlayingInfo = sym("MRMediaRemoteGetNowPlayingInfo", as: GetInfoFn.self)
+        getIsPlaying = sym("MRMediaRemoteGetNowPlayingApplicationIsPlaying", as: GetIsPlayingFn.self)
+        getNowPlayingClient = sym("MRMediaRemoteGetNowPlayingClient", as: GetClientFn.self)
+        clientBundleID = sym("MRNowPlayingClientGetBundleIdentifier", as: ClientStrFn.self)
+        clientDisplayName = sym("MRNowPlayingClientGetDisplayName", as: ClientStrFn.self)
+        sendCommand = sym("MRMediaRemoteSendCommand", as: SendCmdFn.self)
+        setElapsedTime = sym("MRMediaRemoteSetElapsedTime", as: SetElapsedFn.self)
+
+        infoDidChangeNotification = notifName(
+            "kMRMediaRemoteNowPlayingInfoDidChangeNotification",
+            fallback: "kMRMediaRemoteNowPlayingInfoDidChangeNotification"
+        )
+        isPlayingDidChangeNotification = notifName(
+            "kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification",
+            fallback: "kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification"
+        )
+        clientDidChangeNotification = notifName(
+            "kMRMediaRemoteNowPlayingApplicationDidChangeNotification",
+            fallback: "kMRMediaRemoteNowPlayingApplicationDidChangeNotification"
+        )
+
+        isAvailable = (getNowPlayingInfo != nil && registerNotifications != nil)
+    }
+}
+
+// MARK: - Media Control Engine
 
 @MainActor
 final class MediaControlEngine: ObservableObject {
     static let shared = MediaControlEngine()
 
     @Published private(set) var title: String = "未在播放"
-    @Published private(set) var artist: String = "支持 Apple Music / Spotify / 全局媒体键"
+    @Published private(set) var artist: String = "支持浏览器、Apple Music 与全局音频"
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var elapsedSeconds: Double = 0
     @Published private(set) var durationSeconds: Double = 0
     @Published private(set) var artwork: NSImage?
+    @Published private(set) var sourceAppIcon: NSImage?
     @Published private(set) var activeBundleID: String?
 
-    private var observers: [NSObjectProtocol] = []
+    private struct AudioProcessInfo {
+        let name: String
+        let bundleID: String
+        let icon: NSImage?
+    }
+
+    private var dncObservers: [NSObjectProtocol] = []
+    private var ncObservers: [NSObjectProtocol] = []
     private var progressTimer: DispatchSourceTimer?
     private let scriptQueue = DispatchQueue(label: "com.targanbar.media.script", qos: .utility)
+
     private var lastTrackSignature: String = ""
+    private var mediaRemoteHasTitle: Bool = false
+    private var mediaRemoteIsPlaying: Bool = false
+    private var mediaRemoteTitle: String = ""
+    private var mediaRemoteArtist: String = ""
+    private var mediaRemoteDuration: Double = 0
+    private var mediaRemoteElapsed: Double = 0
+    private var mediaRemoteArtwork: NSImage?
+    private var mediaRemoteBundleID: String?
+    private var mediaRemoteClientName: String?
+
+    private var activeAudioApp: AudioProcessInfo?
+    private var appIconCache: [String: NSImage] = [:]
+
+    // CoreAudio ProcessObjectList listener tracking
+    private var trackedProcessObjects: [AudioObjectID] = []
+    private var processListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var processStateListenerBlock: AudioObjectPropertyListenerBlock?
 
     private init() {}
 
     func start() {
-        guard observers.isEmpty else { return }
-        let dnc = DistributedNotificationCenter.default()
+        guard dncObservers.isEmpty && ncObservers.isEmpty else { return }
 
-        let musicObs = dnc.addObserver(
-            forName: NSNotification.Name("com.apple.Music.playerInfo"),
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let info = note.userInfo
-            Task { @MainActor [weak self] in
-                self?.handlePlayerNotification(bundleID: "com.apple.Music", userInfo: info)
-            }
-        }
+        installMediaRemoteListeners()
+        installLegacyPlayerListeners()
+        installAudioProcessListeners()
 
-        let spotifyObs = dnc.addObserver(
-            forName: NSNotification.Name("com.spotify.client.PlaybackStateChanged"),
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let info = note.userInfo
-            Task { @MainActor [weak self] in
-                self?.handlePlayerNotification(bundleID: "com.spotify.client", userInfo: info)
-            }
-        }
-
-        observers = [musicObs, spotifyObs]
-        probeRunningNativePlayerOnce()
+        refreshFromMediaRemote()
+        refreshAudioProcessActivity()
     }
 
     func stop() {
-        for obs in observers {
+        for obs in dncObservers {
             DistributedNotificationCenter.default().removeObserver(obs)
         }
-        observers.removeAll()
+        dncObservers.removeAll()
+
+        for obs in ncObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        ncObservers.removeAll()
+
+        if MediaRemoteBridge.shared.isAvailable {
+            MediaRemoteBridge.shared.unregisterNotifications?()
+        }
+
+        removeAudioProcessListeners()
         stopProgressTimer()
     }
 
@@ -78,7 +175,14 @@ final class MediaControlEngine: ObservableObject {
     // MARK: - Playback Controls
 
     func togglePlayPause() {
-        if let bid = activeBundleID, isAppRunning(bid) {
+        if MediaRemoteBridge.shared.sendCommand?(2, nil) == true { // kMRTogglePlayPause
+            isPlaying.toggle()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.refreshFromMediaRemote()
+            }
+            return
+        }
+        if let bid = activeBundleID, (bid == "com.apple.Music" || bid == "com.spotify.client"), isAppRunning(bid) {
             let appName = bid == "com.spotify.client" ? "Spotify" : "Music"
             runAppleScript("tell application \"\(appName)\" to playpause")
             isPlaying.toggle()
@@ -89,7 +193,13 @@ final class MediaControlEngine: ObservableObject {
     }
 
     func nextTrack() {
-        if let bid = activeBundleID, isAppRunning(bid) {
+        if MediaRemoteBridge.shared.sendCommand?(4, nil) == true { // kMRNextTrack
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.refreshFromMediaRemote()
+            }
+            return
+        }
+        if let bid = activeBundleID, (bid == "com.apple.Music" || bid == "com.spotify.client"), isAppRunning(bid) {
             let appName = bid == "com.spotify.client" ? "Spotify" : "Music"
             runAppleScript("tell application \"\(appName)\" to next track")
         } else {
@@ -98,7 +208,13 @@ final class MediaControlEngine: ObservableObject {
     }
 
     func previousTrack() {
-        if let bid = activeBundleID, isAppRunning(bid) {
+        if MediaRemoteBridge.shared.sendCommand?(5, nil) == true { // kMRPreviousTrack
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.refreshFromMediaRemote()
+            }
+            return
+        }
+        if let bid = activeBundleID, (bid == "com.apple.Music" || bid == "com.spotify.client"), isAppRunning(bid) {
             let appName = bid == "com.spotify.client" ? "Spotify" : "Music"
             runAppleScript("tell application \"\(appName)\" to previous track")
         } else {
@@ -108,150 +224,320 @@ final class MediaControlEngine: ObservableObject {
 
     func seek(to seconds: Double) {
         elapsedSeconds = max(0, min(seconds, durationSeconds))
-        guard let bid = activeBundleID, isAppRunning(bid) else { return }
+        if let setElapsed = MediaRemoteBridge.shared.setElapsedTime {
+            setElapsed(elapsedSeconds)
+            return
+        }
+        guard let bid = activeBundleID, (bid == "com.apple.Music" || bid == "com.spotify.client"), isAppRunning(bid) else {
+            return
+        }
         let appName = bid == "com.spotify.client" ? "Spotify" : "Music"
         runAppleScript("tell application \"\(appName)\" to set player position to \(Int(elapsedSeconds))")
     }
 
-    // MARK: - Event Handling
+    // MARK: - MediaRemote Integration (Chrome / Safari / Arc / Native)
 
-    private func handlePlayerNotification(bundleID: String, userInfo: [AnyHashable: Any]?) {
-        guard let info = userInfo else { return }
-        let stateStr = (info["Player State"] as? String) ?? ""
-        let newTitle = (info["Name"] as? String) ?? ""
-        let newArtist = (info["Artist"] as? String) ?? ""
+    private func installMediaRemoteListeners() {
+        let mr = MediaRemoteBridge.shared
+        guard mr.isAvailable else { return }
+        mr.registerNotifications?(DispatchQueue.main)
 
-        if stateStr.caseInsensitiveCompare("Stopped") == .orderedSame {
-            isPlaying = false
-            stopProgressTimer()
+        let nc = NotificationCenter.default
+        let names = [
+            mr.infoDidChangeNotification,
+            mr.isPlayingDidChangeNotification,
+            mr.clientDidChangeNotification
+        ]
+        for name in names {
+            let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshFromMediaRemote()
+                }
+            }
+            ncObservers.append(obs)
+        }
+    }
+
+    private func refreshFromMediaRemote() {
+        let mr = MediaRemoteBridge.shared
+        guard mr.isAvailable else { return }
+
+        mr.getNowPlayingInfo?(DispatchQueue.main) { [weak self] cfDict in
+            let info = cfDict as? [String: Any] ?? [:]
+            mr.getIsPlaying?(DispatchQueue.main) { [weak self] playing in
+                mr.getNowPlayingClient?(DispatchQueue.main) { [weak self] clientObj in
+                    var clientBID: String?
+                    var clientName: String?
+                    if let obj = clientObj {
+                        clientBID = mr.clientBundleID?(obj) as String?
+                        clientName = mr.clientDisplayName?(obj) as String?
+                    }
+                    Task { @MainActor [weak self] in
+                        self?.applyMediaRemoteSnapshot(
+                            info: info,
+                            playing: playing,
+                            clientBundleID: clientBID,
+                            clientName: clientName
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func applyMediaRemoteSnapshot(
+        info: [String: Any],
+        playing: Bool,
+        clientBundleID: String?,
+        clientName: String?
+    ) {
+        let rawTitle = (info["kMRMediaRemoteNowPlayingInfoTitle"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawArtist = (info["kMRMediaRemoteNowPlayingInfoArtist"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawAlbum = (info["kMRMediaRemoteNowPlayingInfoAlbum"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDuration = (info["kMRMediaRemoteNowPlayingInfoDuration"] as? NSNumber)?.doubleValue ?? 0
+        let rawElapsed = (info["kMRMediaRemoteNowPlayingInfoElapsedTime"] as? NSNumber)?.doubleValue ?? 0
+        let rate = (info["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber)?.doubleValue ?? (playing ? 1.0 : 0.0)
+        let ts = info["kMRMediaRemoteNowPlayingInfoTimestamp"] as? Date
+        let artData = info["kMRMediaRemoteNowPlayingInfoArtworkData"] as? Data
+
+        let isEffectivePlaying = playing || (rate > 0.01 && !rawTitle.isEmpty)
+        mediaRemoteHasTitle = !rawTitle.isEmpty
+        mediaRemoteIsPlaying = isEffectivePlaying
+        mediaRemoteTitle = rawTitle
+        mediaRemoteArtist = !rawArtist.isEmpty ? rawArtist : rawAlbum
+        mediaRemoteDuration = rawDuration > 0 ? rawDuration : 0
+        mediaRemoteElapsed = Self.computeLiveElapsed(
+            baseElapsed: rawElapsed,
+            duration: mediaRemoteDuration,
+            playbackRate: rate,
+            timestamp: ts,
+            isPlaying: isEffectivePlaying
+        )
+        mediaRemoteBundleID = clientBundleID
+        mediaRemoteClientName = clientName
+
+        let sig = "\(clientBundleID ?? "")|\(rawTitle)|\(rawArtist)"
+        if let artData, let downsampled = Self.downsampleArtwork(artData, maxSide: 160) {
+            mediaRemoteArtwork = downsampled
+        } else if sig != lastTrackSignature {
+            mediaRemoteArtwork = nil
+        }
+        lastTrackSignature = sig
+
+        reconcileDisplayState()
+    }
+
+    // MARK: - CoreAudio Process Audio Activity (Zero-Polling Fallback for All Apps/Browsers)
+
+    private func installAudioProcessListeners() {
+        guard #available(macOS 14.2, *) else { return }
+
+        var listAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let listBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAudioProcessActivity()
+            }
+        }
+        processListListenerBlock = listBlock
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &listAddr, DispatchQueue.main, listBlock)
+
+        let stateBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAudioProcessActivity()
+            }
+        }
+        processStateListenerBlock = stateBlock
+    }
+
+    private func refreshAudioProcessActivity() {
+        guard #available(macOS 14.2, *) else { return }
+
+        var listAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &size) == noErr,
+              size > 0 else {
+            activeAudioApp = nil
+            reconcileDisplayState()
             return
         }
 
-        activeBundleID = bundleID
-        isPlaying = (stateStr.caseInsensitiveCompare("Playing") == .orderedSame)
-
-        if !newTitle.isEmpty {
-            title = newTitle
-            artist = newArtist.isEmpty ? (bundleID == "com.spotify.client" ? "Spotify" : "Apple Music") : newArtist
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var objs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &size, &objs) == noErr else {
+            return
         }
 
-        if let totalMs = info["Total Time"] as? NSNumber {
-            // Music sends milliseconds; Spotify sends seconds or ms depending on version
-            let raw = totalMs.doubleValue
-            durationSeconds = raw > 1000 ? (raw / 1000.0) : raw
+        // Maintain per-process running-output listeners without leaking stale object IDs
+        let newSet = Set(objs)
+        var runAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if let stateBlock = processStateListenerBlock {
+            for old in trackedProcessObjects where !newSet.contains(old) {
+                AudioObjectRemovePropertyListenerBlock(old, &runAddr, DispatchQueue.main, stateBlock)
+            }
+            let existingSet = Set(trackedProcessObjects)
+            for obj in objs where !existingSet.contains(obj) {
+                AudioObjectAddPropertyListenerBlock(obj, &runAddr, DispatchQueue.main, stateBlock)
+            }
+        }
+        trackedProcessObjects = objs
+
+        // Inspect which user-facing app is actively outputting audio
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let ignoredDaemonPrefixes = [
+            "com.apple.mediaremoted",
+            "com.apple.audiomxd",
+            "com.apple.audio",
+            "systemsoundserverd",
+            "com.apple.accessibility"
+        ]
+
+        var pidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var bidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        var detected: AudioProcessInfo?
+        for obj in objs {
+            var running: UInt32 = 0
+            var rSize = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(obj, &runAddr, 0, nil, &rSize, &running) == noErr, running != 0 else {
+                continue
+            }
+
+            var pid: pid_t = 0
+            var pSize = UInt32(MemoryLayout<pid_t>.size)
+            _ = AudioObjectGetPropertyData(obj, &pidAddr, 0, nil, &pSize, &pid)
+            if pid == myPID || pid <= 0 { continue }
+
+            var cfBid: Unmanaged<CFString>?
+            var bSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            _ = AudioObjectGetPropertyData(obj, &bidAddr, 0, nil, &bSize, &cfBid)
+            let rawBID = (cfBid?.takeRetainedValue() as String?) ?? ""
+            if ignoredDaemonPrefixes.contains(where: { rawBID.hasPrefix($0) }) { continue }
+
+            if let resolved = resolveHostApp(pid: pid, fallbackBundleID: rawBID) {
+                detected = resolved
+                break
+            }
         }
 
-        let sig = "\(bundleID)|\(newTitle)|\(newArtist)"
-        if sig != lastTrackSignature && !newTitle.isEmpty {
-            lastTrackSignature = sig
+        activeAudioApp = detected
+        reconcileDisplayState()
+    }
+
+    private func removeAudioProcessListeners() {
+        guard #available(macOS 14.2, *) else { return }
+        if let listBlock = processListListenerBlock {
+            var listAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyProcessObjectList,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &listAddr, DispatchQueue.main, listBlock)
+            processListListenerBlock = nil
+        }
+        if let stateBlock = processStateListenerBlock {
+            var runAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningOutput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            for obj in trackedProcessObjects {
+                AudioObjectRemovePropertyListenerBlock(obj, &runAddr, DispatchQueue.main, stateBlock)
+            }
+            processStateListenerBlock = nil
+        }
+        trackedProcessObjects.removeAll()
+    }
+
+    // MARK: - Unified State Reconciliation
+
+    private func reconcileDisplayState() {
+        if mediaRemoteHasTitle && (mediaRemoteIsPlaying || activeAudioApp == nil) {
+            isPlaying = mediaRemoteIsPlaying
+            title = mediaRemoteTitle
+            let resolvedClientName = mediaRemoteClientName
+                ?? activeAudioApp?.name
+                ?? displayName(forBundleID: mediaRemoteBundleID)
+            artist = !mediaRemoteArtist.isEmpty ? mediaRemoteArtist : (resolvedClientName ?? "正在播放")
+            durationSeconds = mediaRemoteDuration
+            elapsedSeconds = mediaRemoteElapsed
+            artwork = mediaRemoteArtwork
+            activeBundleID = mediaRemoteBundleID ?? activeAudioApp?.bundleID
+
+            if let bid = activeBundleID {
+                sourceAppIcon = iconForBundleID(bid) ?? activeAudioApp?.icon
+            } else {
+                sourceAppIcon = activeAudioApp?.icon
+            }
+        } else if let app = activeAudioApp {
+            isPlaying = true
+            title = "\(app.name) 正在播放音频"
+            artist = "系统音频活动"
+            durationSeconds = 0
             elapsedSeconds = 0
-            fetchArtworkAndPosition(for: bundleID)
+            artwork = nil
+            sourceAppIcon = app.icon
+            activeBundleID = app.bundleID
+        } else {
+            isPlaying = false
+            title = "未在播放"
+            artist = "支持浏览器、Apple Music 与全局音频"
+            durationSeconds = 0
+            elapsedSeconds = 0
+            artwork = nil
+            sourceAppIcon = nil
+            activeBundleID = nil
         }
 
         let store = TarganStore.shared
         syncTimerWithVisibility(isOpen: store.isOpen, isMediaTab: store.selectedTab == .home)
     }
 
-    private func probeRunningNativePlayerOnce() {
-        if isAppRunning("com.apple.Music") {
-            fetchTrackSnapshot(for: "com.apple.Music")
-        } else if isAppRunning("com.spotify.client") {
-            fetchTrackSnapshot(for: "com.spotify.client")
-        }
-    }
+    // MARK: - Legacy Music & Spotify Listeners (Fallback if MediaRemote unavailable)
 
-    private func fetchTrackSnapshot(for bundleID: String) {
-        let appName = bundleID == "com.spotify.client" ? "Spotify" : "Music"
-        let src = """
-        tell application "\(appName)"
-            if player state is not stopped then
-                set tName to name of current track
-                set tArtist to artist of current track
-                set tDur to duration of current track
-                set tPos to player position
-                set tState to (player state as string)
-                return tState & "||" & tName & "||" & tArtist & "||" & (tDur as string) & "||" & (tPos as string)
-            end if
-        end tell
-        """
-        scriptQueue.async { [weak self] in
-            guard let script = NSAppleScript(source: src) else { return }
-            var err: NSDictionary?
-            let res = script.executeAndReturnError(&err)
-            guard err == nil, let raw = res.stringValue else { return }
-            let parts = raw.components(separatedBy: "||")
-            guard parts.count >= 5 else { return }
+    private func installLegacyPlayerListeners() {
+        let dnc = DistributedNotificationCenter.default()
+        let musicObs = dnc.addObserver(
+            forName: NSNotification.Name("com.apple.Music.playerInfo"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.activeBundleID = bundleID
-                self.isPlaying = parts[0].localizedCaseInsensitiveContains("playing")
-                self.title = parts[1]
-                self.artist = parts[2]
-                let dur = Double(parts[3]) ?? 0
-                self.durationSeconds = (bundleID == "com.spotify.client" && dur > 1000) ? dur / 1000.0 : dur
-                self.elapsedSeconds = Double(parts[4]) ?? 0
-                self.fetchArtworkAndPosition(for: bundleID)
+                self?.refreshFromMediaRemote()
             }
         }
+        let spotifyObs = dnc.addObserver(
+            forName: NSNotification.Name("com.spotify.client.PlaybackStateChanged"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshFromMediaRemote()
+            }
+        }
+        dncObservers = [musicObs, spotifyObs]
     }
 
-    private func fetchArtworkAndPosition(for bundleID: String) {
-        if bundleID == "com.apple.Music" {
-            let src = """
-            tell application "Music"
-                if player state is not stopped then
-                    set tPos to player position
-                    set rawArt to raw data of artwork 1 of current track
-                    return {tPos, rawArt}
-                end if
-            end tell
-            """
-            scriptQueue.async { [weak self] in
-                guard let script = NSAppleScript(source: src) else { return }
-                var err: NSDictionary?
-                let desc = script.executeAndReturnError(&err)
-                guard err == nil, desc.numberOfItems >= 2 else { return }
-                let pos = desc.atIndex(1)?.doubleValue ?? 0
-                let imgData = desc.atIndex(2)?.data
-                let downsampled = imgData.flatMap { Self.downsampleArtwork($0, maxSide: 160) }
-                Task { @MainActor [weak self] in
-                    self?.elapsedSeconds = pos
-                    if let downsampled {
-                        self?.artwork = downsampled
-                    }
-                }
-            }
-        } else if bundleID == "com.spotify.client" {
-            let src = """
-            tell application "Spotify"
-                if player state is not stopped then
-                    return {player position, artwork url of current track}
-                end if
-            end tell
-            """
-            scriptQueue.async { [weak self] in
-                guard let script = NSAppleScript(source: src) else { return }
-                var err: NSDictionary?
-                let desc = script.executeAndReturnError(&err)
-                guard err == nil, desc.numberOfItems >= 2 else { return }
-                let pos = desc.atIndex(1)?.doubleValue ?? 0
-                let urlStr = desc.atIndex(2)?.stringValue ?? ""
-                Task { @MainActor [weak self] in
-                    self?.elapsedSeconds = pos
-                }
-                if let url = URL(string: urlStr) {
-                    var req = URLRequest(url: url, timeoutInterval: 4.0)
-                    req.cachePolicy = .returnCacheDataElseLoad
-                    URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-                        guard let data, let img = Self.downsampleArtwork(data, maxSide: 160) else { return }
-                        Task { @MainActor [weak self] in
-                            self?.artwork = img
-                        }
-                    }.resume()
-                }
-            }
-        }
-    }
+    // MARK: - Timers & Pure Helpers
 
     private func startProgressTimer() {
         guard progressTimer == nil else { return }
@@ -272,6 +558,60 @@ final class MediaControlEngine: ObservableObject {
         progressTimer = nil
     }
 
+    private func resolveHostApp(pid: pid_t, fallbackBundleID: String) -> AudioProcessInfo? {
+        if let app = NSRunningApplication(processIdentifier: pid),
+           app.activationPolicy == .regular,
+           let name = app.localizedName {
+            let bid = app.bundleIdentifier ?? fallbackBundleID
+            return AudioProcessInfo(name: name, bundleID: bid, icon: app.icon)
+        }
+
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        if proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 {
+            let execPath = String(cString: pathBuf)
+            if let appPath = Self.resolveAppBundlePath(fromExecutablePath: execPath) {
+                let name = FileManager.default.displayName(atPath: appPath).replacingOccurrences(of: ".app", with: "")
+                let bid = Bundle(path: appPath)?.bundleIdentifier ?? fallbackBundleID
+                let icon = cachedIcon(forAppPath: appPath)
+                return AudioProcessInfo(name: name, bundleID: bid, icon: icon)
+            }
+        }
+
+        if !fallbackBundleID.isEmpty,
+           let name = displayName(forBundleID: fallbackBundleID) {
+            return AudioProcessInfo(name: name, bundleID: fallbackBundleID, icon: iconForBundleID(fallbackBundleID))
+        }
+        return nil
+    }
+
+    private func displayName(forBundleID bid: String?) -> String? {
+        guard let bid, !bid.isEmpty else { return nil }
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first,
+           let name = app.localizedName {
+            return name
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+            return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        }
+        return nil
+    }
+
+    private func iconForBundleID(_ bid: String) -> NSImage? {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+            return cachedIcon(forAppPath: url.path)
+        }
+        return nil
+    }
+
+    private func cachedIcon(forAppPath path: String) -> NSImage {
+        if let cached = appIconCache[path] { return cached }
+        if appIconCache.count >= 24 { appIconCache.removeAll() }
+        let img = NSWorkspace.shared.icon(forFile: path)
+        img.size = NSSize(width: 40, height: 40)
+        appIconCache[path] = img
+        return img
+    }
+
     private func runAppleScript(_ source: String) {
         scriptQueue.async {
             var err: NSDictionary?
@@ -283,7 +623,6 @@ final class MediaControlEngine: ObservableObject {
         !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
     }
 
-    /// Posts native macOS media key (Play=16, Next=17, Prev=18) for browser/universal control.
     private func sendSystemMediaKey(_ key: Int) {
         func post(down: Bool) {
             let flags = NSEvent.ModifierFlags(rawValue: down ? 0xa00 : 0xb00)
@@ -304,6 +643,33 @@ final class MediaControlEngine: ObservableObject {
         }
         post(down: true)
         post(down: false)
+    }
+
+    // MARK: - Testable Pure Helpers
+
+    nonisolated static func computeLiveElapsed(
+        baseElapsed: Double,
+        duration: Double,
+        playbackRate: Double,
+        timestamp: Date?,
+        now: Date = Date(),
+        isPlaying: Bool
+    ) -> Double {
+        let clampedBase = max(0, baseElapsed)
+        var result = clampedBase
+        if isPlaying, playbackRate > 0, let ts = timestamp {
+            let delta = max(0, now.timeIntervalSince(ts))
+            result = clampedBase + delta * playbackRate
+        }
+        if duration > 0 {
+            return min(duration, max(0, result))
+        }
+        return max(0, result)
+    }
+
+    nonisolated static func resolveAppBundlePath(fromExecutablePath path: String) -> String? {
+        guard let range = path.range(of: ".app/") else { return nil }
+        return String(path[..<range.upperBound].dropLast())
     }
 
     private nonisolated static func downsampleArtwork(_ data: Data, maxSide: CGFloat) -> NSImage? {
