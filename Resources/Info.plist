@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh-Hans</string>
+    <key>CFBundleDisplayName</key>
+    <string>TarganBar</string>
+    <key>CFBundleExecutable</key>
+    <string>TarganBar</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.targanbar.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>TarganBar</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 TarganBar. All rights reserved.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>TarganBar 需要自动化权限以控制 Apple Music、Spotify 等本地媒体播放器。</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>TarganBar 需要蓝牙权限以显示已连接的音频与外设设备及其连接状态。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>TarganBar 在开启局域网快传时需要使用本地网络分享暂存架文件。</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>TarganBar 需要访问文件以支持暂存架拖放与隔空传送。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>TarganBar 需要访问文件以支持暂存架拖放与隔空传送。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>TarganBar 需要访问文件以支持暂存架拖放与隔空传送。</string>
+</dict>
+</plist>
