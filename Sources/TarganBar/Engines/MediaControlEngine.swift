@@ -130,6 +130,10 @@ final class MediaControlEngine: ObservableObject {
     private var appIconCache: [String: NSImage] = [:]
     private var pendingPlayState: Bool?
     private var pendingPlayStateDeadline: Date = .distantPast
+    private var isFetchingBridge: Bool = false
+    private var lastBridgeFetchAt: Date = .distantPast
+    private var bridgeRefreshWorkItem: DispatchWorkItem?
+    private var progressSyncTick: Int = 0
 
     // CoreAudio ProcessObjectList listener tracking
     private var trackedProcessObjects: [AudioObjectID] = []
@@ -326,12 +330,117 @@ final class MediaControlEngine: ObservableObject {
         }
 
         group.notify(queue: .main) { [weak self] in
-            self?.applyMediaRemoteSnapshot(
-                info: info,
-                playing: playing,
-                clientBundleID: clientBID,
-                clientName: clientName
-            )
+            guard let self else { return }
+            if info.isEmpty && (clientBID == nil || clientBID?.isEmpty == true) {
+                self.scheduleBridgeFetch(delay: 0)
+            } else {
+                self.applyMediaRemoteSnapshot(
+                    info: info,
+                    playing: playing,
+                    clientBundleID: clientBID,
+                    clientName: clientName
+                )
+            }
+        }
+    }
+
+    private func scheduleBridgeFetch(delay: TimeInterval) {
+        bridgeRefreshWorkItem?.cancel()
+        if delay <= 0.01 {
+            bridgeRefreshWorkItem = nil
+            fetchViaPlatformBridge()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.bridgeRefreshWorkItem = nil
+            self?.fetchViaPlatformBridge()
+        }
+        bridgeRefreshWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func fetchViaPlatformBridge() {
+        let now = Date()
+        guard !isFetchingBridge, now.timeIntervalSince(lastBridgeFetchAt) >= 0.20 else { return }
+        isFetchingBridge = true
+        lastBridgeFetchAt = now
+
+        let needArtwork = (mediaRemoteArtwork == nil)
+        let jxa = """
+        ObjC.import('Foundation');
+        const bundle = $.NSBundle.bundleWithPath('/System/Library/PrivateFrameworks/MediaRemote.framework');
+        bundle.load;
+        const cls = $.NSClassFromString('MRNowPlayingRequest');
+        const player = cls ? cls.localNowPlayingPlayerPath : null;
+        const item = cls ? cls.localNowPlayingItem : null;
+        const m = item ? item.metadata : null;
+        let artB64 = "";
+        if (\(needArtwork ? "true" : "false") && m && m.artworkAvailable && item && item.artwork && item.artwork.imageData) {
+            const d = item.artwork.imageData;
+            if (d.length > 0 && d.length <= 2000000) {
+                artB64 = ObjC.unwrap(d.base64EncodedStringWithOptions(0));
+            }
+        }
+        const rate = m ? Number(m.playbackRate || 0) : 0;
+        const result = {
+            bundleID: (player && player.client && player.client.bundleIdentifier) ? ObjC.unwrap(player.client.bundleIdentifier) : "",
+            clientName: (player && player.client && player.client.displayName) ? ObjC.unwrap(player.client.displayName) : "",
+            title: (m && m.title) ? ObjC.unwrap(m.title) : "",
+            artist: (m && m.trackArtistName) ? ObjC.unwrap(m.trackArtistName) : "",
+            album: (m && m.albumName) ? ObjC.unwrap(m.albumName) : "",
+            duration: m ? Number(m.duration || 0) : 0,
+            elapsed: m ? Number(m.calculatedPlaybackPosition || m.elapsedTime || 0) : 0,
+            rate: rate,
+            isPlaying: rate > 0.01,
+            artworkBase64: artB64
+        };
+        JSON.stringify(result);
+        """
+
+        scriptQueue.async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-l", "JavaScript", "-e", jxa]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+
+            var parsed: MediaBridgeSnapshot?
+            do {
+                try proc.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0 {
+                    parsed = Self.parseBridgeSnapshot(from: data)
+                }
+            } catch {
+                parsed = nil
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isFetchingBridge = false
+                guard let snap = parsed else { return }
+                var syntheticInfo: [String: Any] = [:]
+                if !snap.title.isEmpty {
+                    syntheticInfo["kMRMediaRemoteNowPlayingInfoTitle"] = snap.title
+                    syntheticInfo["kMRMediaRemoteNowPlayingInfoArtist"] = snap.artist
+                    syntheticInfo["kMRMediaRemoteNowPlayingInfoAlbum"] = snap.album
+                    syntheticInfo["kMRMediaRemoteNowPlayingInfoDuration"] = NSNumber(value: snap.duration)
+                    syntheticInfo["kMRMediaRemoteNowPlayingInfoElapsedTime"] = NSNumber(value: snap.elapsed)
+                    syntheticInfo["kMRMediaRemoteNowPlayingInfoPlaybackRate"] = NSNumber(value: snap.rate)
+                    syntheticInfo["kMRMediaRemoteNowPlayingInfoTimestamp"] = Date()
+                    if !snap.artworkBase64.isEmpty, let artData = Data(base64Encoded: snap.artworkBase64) {
+                        syntheticInfo["kMRMediaRemoteNowPlayingInfoArtworkData"] = artData
+                    }
+                }
+                self.applyMediaRemoteSnapshot(
+                    info: syntheticInfo,
+                    playing: snap.isPlaying,
+                    clientBundleID: snap.bundleID.isEmpty ? nil : snap.bundleID,
+                    clientName: snap.clientName.isEmpty ? nil : snap.clientName
+                )
+            }
         }
     }
 
@@ -511,8 +620,12 @@ final class MediaControlEngine: ObservableObject {
             detected = candidates.first(where: { $0.bundleID == best.bundleID && $0.name == best.name })
         }
 
+        let prevBundleID = activeAudioApp?.bundleID
         activeAudioApp = detected
         reconcileDisplayState()
+        if prevBundleID != detected?.bundleID || detected != nil || mediaRemoteHasTitle {
+            scheduleBridgeFetch(delay: 0.25)
+        }
     }
 
     private func removeAudioProcessListeners() {
@@ -642,12 +755,17 @@ final class MediaControlEngine: ObservableObject {
 
     private func startProgressTimer() {
         guard progressTimer == nil else { return }
+        progressSyncTick = 0
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(250))
         t.setEventHandler { [weak self] in
-            guard let self, self.isPlaying else { return }
-            if self.durationSeconds > 0 {
+            guard let self else { return }
+            self.progressSyncTick &+= 1
+            if self.isPlaying, self.durationSeconds > 0 {
                 self.elapsedSeconds = min(self.durationSeconds, self.elapsedSeconds + 1.0)
+            }
+            if self.progressSyncTick % 3 == 0 {
+                self.refreshFromMediaRemote()
             }
         }
         progressTimer = t
@@ -767,6 +885,11 @@ final class MediaControlEngine: ObservableObject {
         return max(0, result)
     }
 
+    nonisolated static func parseBridgeSnapshot(from data: Data) -> MediaBridgeSnapshot? {
+        guard !data.isEmpty else { return nil }
+        return try? JSONDecoder().decode(MediaBridgeSnapshot.self, from: data)
+    }
+
     nonisolated static func resolveAppBundlePath(fromExecutablePath path: String) -> String? {
         guard let range = path.range(of: ".app/") else { return nil }
         return String(path[..<range.upperBound].dropLast())
@@ -859,4 +982,17 @@ final class MediaControlEngine: ObservableObject {
         out.addRepresentation(rep)
         return out
     }
+}
+
+struct MediaBridgeSnapshot: Decodable, Equatable {
+    let bundleID: String
+    let clientName: String
+    let title: String
+    let artist: String
+    let album: String
+    let duration: Double
+    let elapsed: Double
+    let rate: Double
+    let isPlaying: Bool
+    let artworkBase64: String
 }

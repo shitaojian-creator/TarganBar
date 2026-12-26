@@ -282,4 +282,24 @@ final class TarganBarTests: XCTestCase {
         XCTAssertFalse(docked.path(in: rect).isEmpty)
         XCTAssertTrue(floating.path(in: .zero).isEmpty)
     }
+
+    func testMediaBridgeSnapshotJSONParsing() {
+        let pausedJSON = Data("""
+        {"bundleID":"com.google.Chrome","clientName":"Google Chrome","title":"飞牛影视","artist":"","album":"","duration":3765.225,"elapsed":859.02,"rate":0,"isPlaying":false,"artworkBase64":""}
+        """.utf8)
+        let paused = MediaControlEngine.parseBridgeSnapshot(from: pausedJSON)
+        XCTAssertEqual(paused?.title, "飞牛影视")
+        XCTAssertEqual(paused?.isPlaying, false)
+        XCTAssertEqual(paused?.rate ?? -1, 0, accuracy: 0.001)
+
+        let playingJSON = Data("""
+        {"bundleID":"com.netease.163music","clientName":"网易云音乐","title":"晴天","artist":"周杰伦","album":"叶惠美","duration":269,"elapsed":45,"rate":1,"isPlaying":true,"artworkBase64":""}
+        """.utf8)
+        let playing = MediaControlEngine.parseBridgeSnapshot(from: playingJSON)
+        XCTAssertEqual(playing?.title, "晴天")
+        XCTAssertEqual(playing?.isPlaying, true)
+        XCTAssertEqual(playing?.artist, "周杰伦")
+
+        XCTAssertNil(MediaControlEngine.parseBridgeSnapshot(from: Data("invalid".utf8)))
+    }
 }
